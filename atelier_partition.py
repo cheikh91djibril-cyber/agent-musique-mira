@@ -941,16 +941,19 @@ KARAOKE_HTML = r"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:6px;color:#222;background:transparent}
-@media (prefers-color-scheme: dark){body{color:#eee}}
+@media (prefers-color-scheme: dark){body{color:#eee} button{background:#333;color:#eee;border-color:#666} select{background:#333;color:#eee}}
 button{font-size:16px;padding:12px 14px;margin:4px 6px 4px 0;border-radius:10px;border:1px solid #999;background:#f4f4f4;color:#222}
 button:disabled{opacity:.45}
 #chanter{background:#e53935;color:#fff;border-color:#e53935}
-#etat{margin:8px 0;font-size:15px;min-height:22px}
+#etat{margin:8px 0;font-size:17px;min-height:26px}
 .rg{display:flex;align-items:center;gap:8px;margin:6px 0;font-size:14px}
-.rg input{flex:1}
+.rg input[type=range]{flex:1}
+h4{margin:14px 0 4px 0;font-size:15px}
+.cases label{display:inline-block;margin:3px 12px 3px 0;font-size:15px;white-space:nowrap}
 audio{width:100%;margin-top:8px}
 a#dl{display:inline-block;margin-top:8px;padding:10px 14px;border-radius:10px;background:#1e88e5;color:#fff;text-decoration:none}
 #resultat{display:none;margin-top:10px}
+.petit{font-size:13px;opacity:.75}
 </style>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/lamejs/1.2.1/lame.min.js" onerror="window.__nolame=1"></script>
 </head><body>
@@ -959,46 +962,74 @@ a#dl{display:inline-block;margin-top:8px;padding:10px 14px;border-radius:10px;ba
 <button id="arreter" disabled>⏹ Arrêter</button>
 <button id="reprendre" disabled>↺ Reprendre</button>
 </div>
-<div id="etat">Mettez des écouteurs, puis appuyez sur Chanter : la musique et le micro démarrent ensemble.</div>
+<div class="cases"><label><input type="checkbox" id="compte" checked> Décompte 3‑2‑1 avant de chanter</label></div>
+<div id="etat">Mettez des écouteurs, puis appuyez sur Chanter : décompte, puis la musique et le micro démarrent ensemble.</div>
 <div id="resultat">
 <b>Résultat : voix + musique</b>
 <audio id="res" controls></audio>
-<div id="info" style="font-size:13px;opacity:.85;margin:4px 0"></div>
+
+<h4>Calage</h4>
+<div id="info" class="petit"></div>
 <div style="font-size:18px;margin:6px 0"><b>Décalage voix : <span id="vdec">0</span> ms</b></div>
 <div>
 <button class="aj" data-d="-20">−20</button><button class="aj" data-d="-5">−5</button><button class="aj" data-d="5">+5</button><button class="aj" data-d="20">+20</button><button id="auto">Auto</button>
 </div>
 <div class="rg"><input id="dec" type="range" min="-500" max="300" step="5" value="0"></div>
-<div class="rg"><span style="min-width:150px">Volume voix</span><input id="vv" type="range" min="0.2" max="2" step="0.1" value="1"></div>
-<div class="rg"><span style="min-width:150px">Volume musique</span><input id="vf" type="range" min="0.2" max="1.5" step="0.1" value="0.8"></div>
-<div style="font-size:13px;opacity:.75">Voix en retard sur la musique : valeur plus négative (−). Voix en avance : valeur plus positive (+). Les boutons changent la valeur par petits pas.</div>
-<div class="rg"><span style="min-width:110px">Effet voix</span><select id="eff" style="font-size:16px;padding:8px;flex:1">
-<option value="none">Aucun</option><option value="salle">Salle (réverbération courte)</option><option value="eglise">Église (grande réverbération)</option>
-<option value="echo">Écho</option><option value="claire">Voix claire</option><option value="chaude">Voix chaude</option><option value="polie">Voix régulière (compression)</option></select></div>
-<div class="rg"><span style="min-width:110px">Dosage effet</span><input id="dose" type="range" min="0" max="1" step="0.05" value="0.6"></div>
+<div class="petit">Voix en retard sur la musique : valeur plus négative (−). Voix en avance : plus positive (+).</div>
+
+<h4>Volumes</h4>
+<div class="cases"><label><input type="checkbox" id="niv" checked class="fx"> Équilibrage automatique voix / musique</label></div>
+<div class="rg"><span style="min-width:110px">Volume voix</span><input id="vv" type="range" min="0.2" max="3" step="0.1" value="1" class="fx"></div>
+<div class="rg"><span style="min-width:110px">Volume musique</span><input id="vf" type="range" min="0.2" max="1.5" step="0.1" value="1" class="fx"></div>
+
+<h4>Autotune</h4>
+<div class="rg"><span style="min-width:110px">Mode</span><select id="at_mode" class="at" style="font-size:16px;padding:8px;flex:1">
+<option value="none">Aucun</option><option value="robot">Robot (effet marqué)</option><option value="naturel">Naturel (discret)</option></select></div>
+<div class="rg"><span style="min-width:110px">Notes visées</span><select id="at_gamme" class="at" style="font-size:16px;padding:8px;flex:1">
+<option value="gamme">Gamme de la partition</option><option value="chrom">Toutes les notes (demi-tons)</option></select></div>
+<div class="rg"><span style="min-width:110px">Force (naturel)</span><input id="at_force" class="at" type="range" min="0.3" max="1" step="0.05" value="0.8"></div>
+
+<h4>Effets (combinables)</h4>
+<div class="cases">
+<label><input type="checkbox" class="fx" id="ef_comp"> Compression</label>
+<label><input type="checkbox" class="fx" id="ef_clair"> Voix claire</label>
+<label><input type="checkbox" class="fx" id="ef_chaude"> Voix chaude</label>
+<label><input type="checkbox" class="fx" id="ef_radio"> Radio / téléphone</label>
+<label><input type="checkbox" class="fx" id="ef_satur"> Saturation</label>
+<label><input type="checkbox" class="fx" id="ef_doub"> Doublage (voix épaissie)</label>
+<label><input type="checkbox" class="fx" id="ef_echo"> Écho</label>
+</div>
+<div class="rg"><span style="min-width:110px">Réverbération</span><select id="rev" class="fx" style="font-size:16px;padding:8px;flex:1">
+<option value="none">Aucune</option><option value="salle">Salle</option><option value="eglise">Église</option></select></div>
+<div class="rg"><span style="min-width:110px">Intensité effets</span><input id="dose" class="fx" type="range" min="0" max="1" step="0.05" value="0.6"></div>
+
 <button id="dlmp3">Télécharger (MP3)</button>
 <a id="dl" download="voix-et-musique.wav">Télécharger (WAV)</a>
 </div>
 <script>
-const B64="__B64__", MIME="__MIME__";
+const B64="__B64__", MIME="__MIME__", BPM=__BPM__, PCS=__PCS__;
 const $=id=>document.getElementById(id);
 const backing=new Audio("data:"+MIME+";base64,"+B64);
-let stream=null, rec=null, recording=false, voiceBuf=null, backBuf=null, lastUrl=null, timer=null, t0=0;
-let lastData=null, lastSr=44100; let profil="inconnu", autoMs=0, typeAppareil="", appliqueAuto=false;
+let stream=null, rec=null, app="idle", gen=0, voiceBuf=null, backBuf=null, lastUrl=null, timer=null, t0=0, actx=null;
+let lastData=null, lastSr=44100, profil="inconnu", autoMs=0, typeAppareil="", appliqueAuto=false;
+let tunedBuf=null, cleTuned="", voixCourante=null; const rmsCache=new Map();
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function etat(t){$("etat").textContent=t}
-function boutons(){ $("chanter").disabled=recording; $("arreter").disabled=!recording; $("reprendre").disabled=!(recording||voiceBuf); }
+function boutons(){ $("chanter").disabled=app!=="idle"; $("arreter").disabled=!(app==="rec"||app==="compte"); $("reprendre").disabled=!(app!=="idle"||voiceBuf); }
 function b64buf(b){const bin=atob(b);const u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return u.buffer}
+function clampDec(v){ return Math.max(-500,Math.min(300,Math.round(v/5)*5)); }
+
+/* ---------- micro et estimation du decalage ---------- */
 async function micro(){
   if(stream && stream.getTracks().every(t=>t.readyState==="live")) return stream;
   stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:false,autoGainControl:false}});
   try{ estimer(); }catch(_){}
   return stream;
 }
-function clampDec(v){ return Math.max(-500,Math.min(300,Math.round(v/5)*5)); }
 function estimer(){
   let ent=0, sor=0, label="";
   try{ const t=stream.getAudioTracks()[0]; label=t.label||""; const st=t.getSettings?t.getSettings():{}; if(st.latency) ent=st.latency*1000; }catch(_){}
-  try{ const AC=window.AudioContext||window.webkitAudioContext; const c=new AC(); sor=((c.outputLatency||0)+(c.baseLatency||0))*1000; c.close(); }catch(_){}
+  try{ const c=ctxAudio(); sor=((c.outputLatency||0)+(c.baseLatency||0))*1000; }catch(_){}
   const L=label.toLowerCase(); let heur=290; typeAppareil="micro du téléphone";
   if(/bluetooth|airpods|buds|\bbt\b|jabra|bose|jbl|sony|galaxy|oppo|huawei|xiaomi.*buds/.test(L)){ typeAppareil="écouteurs Bluetooth"; heur=400; }
   else if(/usb|wired|headset|headphone|casque|jack|filaire/.test(L)){ typeAppareil="casque ou écouteurs filaires"; heur=250; }
@@ -1013,38 +1044,163 @@ function estimer(){
 }
 function sauver(){ try{ localStorage.setItem("mira_dec::"+profil,$("dec").value); }catch(_){} }
 function ajuster(d){ $("dec").value=clampDec(parseInt($("dec").value)+d); $("vdec").textContent=$("dec").value; sauver(); melanger(); }
+
+/* ---------- decompte ---------- */
+function ctxAudio(){ const AC=window.AudioContext||window.webkitAudioContext; if(!actx) actx=new AC(); if(actx.state==="suspended") actx.resume(); return actx; }
+function bip(f,d){ const ac=ctxAudio(), o=ac.createOscillator(), g=ac.createGain(); o.type="sine"; o.frequency.value=f;
+  const t=ac.currentTime; g.gain.setValueAtTime(0.5,t); g.gain.exponentialRampToValueAtTime(0.001,t+d); o.connect(g); g.connect(ac.destination); o.start(t); o.stop(t+d+0.02); }
+async function decompte(myGen){
+  const beat=Math.max(350,Math.min(1000,60000/BPM)); ctxAudio();
+  for(const n of [3,2,1]){ if(myGen!==gen) return false; etat("⏳ "+n+" …"); bip(n===1?1320:880,0.15); await sleep(beat); }
+  return myGen===gen;
+}
+
+/* ---------- enregistrement ---------- */
 async function demarrer(){
-  if(recording) return;
-  try{ await micro(); }catch(e){ etat("Micro indisponible ou refusé : "+(e.message||e)); return; }
+  if(app!=="idle") return;
+  const myGen=++gen; app="compte"; boutons();
+  try{ await micro(); }catch(e){ app="idle"; boutons(); etat("Micro indisponible ou refusé : "+(e.message||e)); return; }
+  if(myGen!==gen) return;
+  if($("compte").checked){ if(!(await decompte(myGen))) return; }
   const morceaux=[]; const r=new MediaRecorder(stream); rec=r; r.annule=false;
   r.ondataavailable=e=>{ if(e.data&&e.data.size) morceaux.push(e.data); };
-  r.onstop=async()=>{ if(r.annule||r!==rec) return; recording=false; clearInterval(timer); boutons();
+  r.onstop=async()=>{ if(r.annule||r!==rec) return; app="idle"; clearInterval(timer); boutons();
     await traiter(new Blob(morceaux,{type:r.mimeType||"audio/webm"})); };
   backing.pause(); backing.currentTime=0;
   r.start();
   try{ await backing.play(); }
-  catch(e){ r.annule=true; try{r.stop()}catch(_){} etat("Le navigateur a bloqué la musique. Appuyez encore une fois sur Chanter."); return; }
-  recording=true; t0=Date.now(); boutons();
+  catch(e){ r.annule=true; try{r.stop()}catch(_){} app="idle"; boutons(); etat("Le navigateur a bloqué la musique. Appuyez encore une fois sur Chanter."); return; }
+  app="rec"; t0=Date.now(); boutons();
   timer=setInterval(()=>etat("🔴 Enregistrement… "+((Date.now()-t0)/1000).toFixed(0)+" s"+(backing.ended?" (musique finie, continuez ou appuyez sur Arrêter)":" (musique en cours)")),250);
-  etat("🔴 Enregistrement…");
+  etat("🔴 Enregistrement… chantez !");
 }
-function arreter(){ if(!recording) return; backing.pause(); etat("Traitement…"); rec.stop(); }
+function arreter(){
+  if(app==="compte"){ gen++; app="idle"; boutons(); etat("Décompte annulé."); return; }
+  if(app!=="rec") return; backing.pause(); etat("Traitement…"); rec.stop();
+}
 function reprendre(){
-  if(recording){ rec.annule=true; try{rec.stop()}catch(_){} recording=false; clearInterval(timer); }
-  voiceBuf=null; $("resultat").style.display="none"; boutons();
-  etat("On reprend depuis le début…");
-  setTimeout(demarrer,200);
+  gen++;
+  if(app==="rec"){ rec.annule=true; try{rec.stop()}catch(_){} clearInterval(timer); }
+  backing.pause(); app="idle"; voiceBuf=null; tunedBuf=null; cleTuned=""; $("resultat").style.display="none"; boutons();
+  etat("On reprend depuis le début…"); setTimeout(demarrer,200);
 }
 async function traiter(blob){
   try{
-    const AC=window.AudioContext||window.webkitAudioContext; const c=new AC();
+    const c=new (window.AudioContext||window.webkitAudioContext)();
     voiceBuf=await c.decodeAudioData(await blob.arrayBuffer());
     if(!backBuf) backBuf=await c.decodeAudioData(b64buf(B64));
-    c.close();
+    c.close(); tunedBuf=null; cleTuned="";
     await melanger(); boutons();
-    etat("Terminé. Écoutez le résultat ci-dessous, réglez le décalage si besoin, ou appuyez sur Reprendre.");
+    etat("Terminé. Écoutez le résultat, réglez le calage, l'autotune et les effets, ou appuyez sur Reprendre.");
   }catch(e){ etat("Impossible de traiter l'enregistrement : "+(e.message||e)); }
 }
+
+/* ---------- autotune ---------- */
+function mono(buf){ const n=buf.length,ch=buf.numberOfChannels,o=new Float32Array(n); for(let c=0;c<ch;c++){const d=buf.getChannelData(c); for(let i=0;i<n;i++)o[i]+=d[i]/ch;} return o; }
+function f0Piste(x,sr){
+  const D=Math.max(1,Math.round(sr/16000)), sr2=sr/D, n2=Math.floor(x.length/D);
+  const y=new Float32Array(n2); for(let i=0;i<n2;i++){let s=0;for(let k=0;k<D;k++)s+=x[i*D+k]; y[i]=s/D;}
+  const hop=Math.max(1,Math.round(sr2*0.01)), W=Math.round(sr2*0.032), tauMin=Math.floor(sr2/800), tauMax=Math.floor(sr2/70);
+  const nf=Math.max(0,Math.floor((n2-W-tauMax)/hop)); const f0=new Float32Array(nf); const d=new Float32Array(tauMax+2);
+  for(let f=0;f<nf;f++){ const o=f*hop; let e=0; for(let i=0;i<W;i++) e+=y[o+i]*y[o+i];
+    if(e/W<2e-6){ f0[f]=0; continue; }
+    for(let tau=1;tau<=tauMax;tau++){ let s=0; for(let i=0;i<W;i++){const q=y[o+i]-y[o+i+tau]; s+=q*q;} d[tau]=s; }
+    let run=0; d[0]=1; for(let tau=1;tau<=tauMax;tau++){ run+=d[tau]; d[tau]=d[tau]*tau/(run||1); }
+    let tau=-1; for(let t=tauMin;t<=tauMax;t++){ if(d[t]<0.15){ while(t+1<=tauMax&&d[t+1]<d[t])t++; tau=t; break; } }
+    if(tau<0){ f0[f]=0; continue; }
+    let tf=tau; if(tau>1&&tau<tauMax){ const a=d[tau-1],b=d[tau],c=d[tau+1],den=a-2*b+c; if(Math.abs(den)>1e-9) tf=tau+0.5*(a-c)/den; }
+    f0[f]=sr2/tf; }
+  return {f0, t0:(W/2)*D/sr, hop:hop*D/sr};
+}
+function cibleMidi(m,pcs){ const base=Math.round(m); let best=base,bd=1e9;
+  for(let k=base-7;k<=base+7;k++){ if(pcs[((k%12)+12)%12]){ const dd=Math.abs(k-m); if(dd<bd){bd=dd;best=k;} } } return best; }
+function psola(x,sr,f0,t0,hopS,sh){
+  const n=x.length, nf=f0.length;
+  const idx=s=>Math.min(nf-1,Math.max(0,Math.round((s/sr-t0)/hopS)));
+  const per=s=>{ const f=f0[idx(s)]; return f>0? sr/f : 0; };
+  const mk=[]; let p=-1;
+  for(let pos=0;pos<n;){
+    const T=per(pos);
+    if(T<=0){ p=-1; pos+=Math.floor(sr*0.005); continue; }
+    let a,z;
+    if(p<0){ a=pos; z=Math.min(n-1,pos+Math.floor(T)); } else { a=Math.floor(p+0.8*T); z=Math.min(n-1,Math.floor(p+1.2*T)); if(a>=n) break; }
+    let b=a,bv=-1e9; for(let i=a;i<=z;i++){ if(x[i]>bv){bv=x[i];b=i;} }
+    if(p>=0 && b<=p) b=Math.min(n-1,p+Math.floor(T));
+    p=b; mk.push(p); pos=p+1;
+  }
+  if(mk.length<3) return x.slice();
+  const out=new Float32Array(n), ws=new Float32Array(n);
+  let k=0, ts=mk[0];
+  while(ts<n){
+    const T0=per(ts);
+    if(T0<=0){ ts+=Math.floor(sr*0.005); continue; }
+    while(k+1<mk.length && Math.abs(mk[k+1]-ts)<=Math.abs(mk[k]-ts)) k++;
+    if(Math.abs(mk[k]-ts)>T0*1.5){ ts+=Math.max(1,Math.floor(T0)); continue; }
+    const Tk=Math.max(sr/800, Math.min(sr/70, (k>0? mk[k]-mk[k-1] : (k+1<mk.length? mk[k+1]-mk[k] : T0))));
+    const L=Math.max(2,Math.floor(Tk)), r=Math.pow(2,sh[idx(ts)]/12);
+    for(let i=-L;i<=L;i++){ const si=mk[k]+i, di=ts+i; if(si<0||si>=n||di<0||di>=n) continue; const w=0.5*(1+Math.cos(Math.PI*i/L)); out[di]+=x[si]*w; ws[di]+=w; }
+    ts+=Math.max(1,Math.round(Tk/r));
+  }
+  const res=new Float32Array(n);
+  for(let i=0;i<n;i++){ const m=Math.min(1,ws[i]); res[i]= m>0 ? m*(out[i]/ws[i]) + (1-m)*x[i] : x[i]; }
+  return res;
+}
+function autotune(x,sr,pcs,opt){
+  const P=f0Piste(x,sr), f0=P.f0, nf=f0.length; if(nf<5) return x.slice();
+  const hopS=P.hop, m=new Float32Array(nf);
+  for(let f=0;f<nf;f++) m[f]=f0[f]>0? 69+12*Math.log2(f0[f]/440) : 0;
+  const med=new Float32Array(nf);
+  for(let f=0;f<nf;f++){ if(m[f]<=0){ med[f]=0; continue; } const v=[]; for(let j=-2;j<=2;j++){ const q=m[Math.min(nf-1,Math.max(0,f+j))]; if(q>0) v.push(q); } v.sort((a,b)=>a-b); med[f]=v[Math.floor(v.length/2)]; }
+  const sh=new Float32Array(nf); const a=opt.tau>0? 1-Math.exp(-hopS/opt.tau) : 1; let prev=0, tgtPrev=null;
+  for(let f=0;f<nf;f++){
+    if(med[f]>0){ let tgt=cibleMidi(med[f],pcs);
+      if(tgtPrev!==null && Math.abs(med[f]-tgtPrev)<0.65 && pcs[((tgtPrev%12)+12)%12]) tgt=tgtPrev;
+      tgtPrev=tgt; const want=(tgt-med[f])*opt.force; prev=prev+(want-prev)*a; sh[f]=prev;
+    } else { sh[f]=0; prev=0; tgtPrev=null; } }
+  return psola(x,sr,f0,P.t0,hopS,sh);
+}
+async function preparerVoix(){
+  const mode=$("at_mode").value;
+  if(mode==="none"||!voiceBuf){ voixCourante=voiceBuf; return; }
+  const cle=mode+"|"+$("at_gamme").value+"|"+$("at_force").value+"|"+voiceBuf.length;
+  if(cle===cleTuned && tunedBuf){ voixCourante=tunedBuf; return; }
+  etat("Autotune en cours…"); await sleep(30);
+  const pcs=$("at_gamme").value==="chrom"? new Array(12).fill(1) : PCS;
+  const y=autotune(mono(voiceBuf),voiceBuf.sampleRate,pcs, mode==="robot"? {force:1,tau:0} : {force:parseFloat($("at_force").value),tau:0.08});
+  const ab=new AudioBuffer({length:y.length,sampleRate:voiceBuf.sampleRate,numberOfChannels:1}); ab.copyToChannel(y,0);
+  tunedBuf=ab; cleTuned=cle; voixCourante=ab; etat("Autotune appliqué.");
+}
+
+/* ---------- effets ---------- */
+function filtre(oc,type,f,gain){ const b=oc.createBiquadFilter(); b.type=type; b.frequency.value=f; b.gain.value=gain; return b; }
+function reverbIR(oc,sec,sr){ const n=Math.floor(sec*sr), ir=oc.createBuffer(1,n,sr), x=ir.getChannelData(0); for(let i=0;i<n;i++) x[i]=(Math.random()*2-1)*Math.pow(1-i/n,3.2); return ir; }
+function effets(){ return {clair:$("ef_clair").checked, chaude:$("ef_chaude").checked, radio:$("ef_radio").checked, satur:$("ef_satur").checked,
+  comp:$("ef_comp").checked, doub:$("ef_doub").checked, echo:$("ef_echo").checked, rev:$("rev").value}; }
+function chaine(oc,src,E,dose,sr){
+  let n=src;
+  if(dose<=0) return n;
+  if(E.clair){ const a=filtre(oc,"highshelf",3500,7*dose), b=filtre(oc,"lowshelf",160,-3*dose); n.connect(b); b.connect(a); n=a; }
+  if(E.chaude){ const a=filtre(oc,"lowshelf",250,6*dose), b=filtre(oc,"highshelf",6000,-5*dose); n.connect(a); a.connect(b); n=b; }
+  if(E.radio){ const h=filtre(oc,"highpass",400+300*dose,0), l=filtre(oc,"lowpass",3400-600*dose,0); n.connect(h); h.connect(l); n=l; }
+  if(E.satur){ const w=oc.createWaveShaper(), k=1+8*dose, c=new Float32Array(1024); for(let i=0;i<1024;i++){ const x=i/512-1; c[i]=Math.tanh(k*x)/Math.tanh(k); } w.curve=c; w.oversample="2x"; n.connect(w); n=w; }
+  if(E.comp){ const c=oc.createDynamicsCompressor(); c.threshold.value=-18-20*dose; c.ratio.value=2+4*dose; c.attack.value=0.005; c.release.value=0.2; const g=oc.createGain(); g.gain.value=1+dose; n.connect(c); c.connect(g); n=g; }
+  if(E.doub){ const out=oc.createGain(), dl=oc.createDelay(0.1); dl.delayTime.value=0.025; const lfo=oc.createOscillator(), lg=oc.createGain(); lfo.frequency.value=0.8; lg.gain.value=0.004; lfo.connect(lg); lg.connect(dl.delayTime); lfo.start();
+    const wet=oc.createGain(); wet.gain.value=0.35+0.4*dose; n.connect(out); n.connect(dl); dl.connect(wet); wet.connect(out); n=out; }
+  if(E.echo){ const out=oc.createGain(), dl=oc.createDelay(1.0), fb=oc.createGain(), wet=oc.createGain(); dl.delayTime.value=0.33; fb.gain.value=0.25+0.3*dose; wet.gain.value=0.35+0.5*dose;
+    dl.connect(fb); fb.connect(dl); n.connect(out); n.connect(dl); dl.connect(wet); wet.connect(out); n=out; }
+  if(E.rev!=="none"){ const out=oc.createGain(), conv=oc.createConvolver(), dry=oc.createGain(), wet=oc.createGain(); conv.buffer=reverbIR(oc,E.rev==="eglise"?3.2:1.1,sr);
+    dry.gain.value=1-0.3*dose; wet.gain.value=dose*(E.rev==="eglise"?1.2:0.9); n.connect(dry); dry.connect(out); n.connect(conv); conv.connect(wet); wet.connect(out); n=out; }
+  return n;
+}
+function rmsActif(buf){
+  if(rmsCache.has(buf)) return rmsCache.get(buf);
+  const d=buf.getChannelData(0), F=2048, r=[]; let mx=1e-6;
+  for(let i=0;i+F<=d.length;i+=F){ let s=0; for(let j=0;j<F;j++) s+=d[i+j]*d[i+j]; const v=Math.sqrt(s/F); r.push(v); if(v>mx) mx=v; }
+  let s2=0,c=0; for(const v of r){ if(v>=0.2*mx){ s2+=v*v; c++; } }
+  const res=Math.sqrt(s2/Math.max(1,c))||1e-4; rmsCache.set(buf,res); return res;
+}
+
+/* ---------- melange ---------- */
 function wav16(d,sr){
   const n=d.length, buf=new ArrayBuffer(44+n*2), v=new DataView(buf);
   const w=(o,t)=>{for(let i=0;i<t.length;i++)v.setUint8(o+i,t.charCodeAt(i))};
@@ -1054,24 +1210,34 @@ function wav16(d,sr){
   for(let i=0;i<n;i++){const x=Math.max(-1,Math.min(1,d[i])); v.setInt16(44+i*2,x<0?x*0x8000:x*0x7FFF,true);}
   return new Blob([buf],{type:"audio/wav"});
 }
-function filtre(oc,type,f,gain){ const b=oc.createBiquadFilter(); b.type=type; b.frequency.value=f; b.gain.value=gain; return b; }
-function reverbIR(oc,sec,sr){ const n=Math.floor(sec*sr), ir=oc.createBuffer(1,n,sr), x=ir.getChannelData(0);
-  for(let i=0;i<n;i++) x[i]=(Math.random()*2-1)*Math.pow(1-i/n,3.2); return ir; }
-function chaineVoix(oc,src,sortie,eff,dose,sr){
-  if(eff==="none"||dose<=0){ src.connect(sortie); return; }
-  if(eff==="salle"||eff==="eglise"){
-    const sec=eff==="eglise"?3.2:1.1, conv=oc.createConvolver(); conv.buffer=reverbIR(oc,sec,sr);
-    const sec_g=oc.createGain(); sec_g.gain.value=1-0.3*dose; const hum=oc.createGain(); hum.gain.value=dose*(eff==="eglise"?1.2:0.9);
-    src.connect(sec_g); sec_g.connect(sortie); src.connect(conv); conv.connect(hum); hum.connect(sortie); return; }
-  if(eff==="echo"){
-    const dl=oc.createDelay(1.0); dl.delayTime.value=0.33; const fb=oc.createGain(); fb.gain.value=0.25+0.3*dose;
-    const hum=oc.createGain(); hum.gain.value=0.35+0.5*dose; dl.connect(fb); fb.connect(dl);
-    src.connect(sortie); src.connect(dl); dl.connect(hum); hum.connect(sortie); return; }
-  if(eff==="claire"){ const a=filtre(oc,"highshelf",3500,7*dose), b=filtre(oc,"lowshelf",160,-3*dose); src.connect(b); b.connect(a); a.connect(sortie); return; }
-  if(eff==="chaude"){ const a=filtre(oc,"lowshelf",250,6*dose), b=filtre(oc,"highshelf",6000,-5*dose); src.connect(a); a.connect(b); b.connect(sortie); return; }
-  if(eff==="polie"){ const c=oc.createDynamicsCompressor(); c.threshold.value=-18-20*dose; c.ratio.value=2+4*dose; c.attack.value=0.005; c.release.value=0.2;
-    const g=oc.createGain(); g.gain.value=1+1.2*dose; src.connect(c); c.connect(g); g.connect(sortie); return; }
-  src.connect(sortie);
+let mixBusy=false, mixRedo=false;
+async function melanger(){
+  if(!voiceBuf||!backBuf) return;
+  if(mixBusy){ mixRedo=true; return; }
+  mixBusy=true;
+  try{ do{ mixRedo=false; await preparerVoix(); await rendu(); } while(mixRedo); }
+  catch(e){ etat("Erreur de mélange : "+(e.message||e)); }
+  mixBusy=false;
+}
+async function rendu(){
+  const voix=voixCourante||voiceBuf;
+  const off=parseInt($("dec").value)/1000, E=effets(), dose=parseFloat($("dose").value);
+  let vv=parseFloat($("vv").value), vf=parseFloat($("vf").value);
+  if($("niv").checked){ vv*=Math.max(0.4,Math.min(15,0.12/rmsActif(voix))); vf*=Math.max(0.3,Math.min(2.5,0.07/rmsActif(backBuf))); }
+  $("vdec").textContent=$("dec").value;
+  const sr=44100, debut=Math.max(0,off), saut=Math.max(0,-off);
+  const queue=Math.max(E.rev==="eglise"?3.5:E.rev==="salle"?1.5:0, E.echo?2.5:0);
+  const dur=Math.max(backBuf.duration, debut+voix.duration-saut)+0.3+(dose>0?queue:0);
+  const oc=new OfflineAudioContext(1,Math.ceil(dur*sr),sr);
+  const sb=oc.createBufferSource(); sb.buffer=backBuf; const gb=oc.createGain(); gb.gain.value=vf; sb.connect(gb); gb.connect(oc.destination); sb.start(0);
+  const sv=oc.createBufferSource(); sv.buffer=voix; const gv=oc.createGain(); gv.gain.value=vv; gv.connect(oc.destination);
+  chaine(oc,sv,E,dose,sr).connect(gv); sv.start(debut,saut);
+  const out=await oc.startRendering(); const d=out.getChannelData(0);
+  let pic=0; for(let i=0;i<d.length;i++){const a=Math.abs(d[i]); if(a>pic)pic=a;}
+  if(pic>0.95){const g=0.95/pic; for(let i=0;i<d.length;i++)d[i]*=g;}
+  lastData=d; lastSr=sr;
+  const blob=wav16(d,sr); if(lastUrl) URL.revokeObjectURL(lastUrl); lastUrl=URL.createObjectURL(blob);
+  $("res").src=lastUrl; $("dl").href=lastUrl; $("resultat").style.display="block"; window.__mixDuree=dur;
 }
 function mp3Blob(d,sr){
   const enc=new lamejs.Mp3Encoder(1,sr,128), pcm=new Int16Array(d.length);
@@ -1080,45 +1246,43 @@ function mp3Blob(d,sr){
   const f=enc.flush(); if(f.length) out.push(new Uint8Array(f)); return new Blob(out,{type:"audio/mpeg"});
 }
 function telechargerMp3(){
-  if(!lastData){ return; }
+  if(!lastData) return;
   if(typeof lamejs==="undefined"){ etat("Le MP3 n'est pas disponible (outil d'encodage non chargé). Utilisez le WAV."); return; }
   try{ const u=URL.createObjectURL(mp3Blob(lastData,lastSr)); const a=document.createElement("a"); a.href=u; a.download="voix-et-musique.mp3"; document.body.appendChild(a); a.click(); a.remove(); etat("MP3 prêt : regardez les téléchargements de votre navigateur."); }
   catch(e){ etat("Échec de l'encodage MP3 : "+(e.message||e)+". Utilisez le WAV."); }
 }
-async function melanger(){
-  if(!voiceBuf||!backBuf) return;
-  const off=parseInt($("dec").value)/1000, vv=parseFloat($("vv").value), vf=parseFloat($("vf").value);
-  const eff=$("eff").value, dose=parseFloat($("dose").value);
-  $("vdec").textContent=$("dec").value;
-  const sr=44100, debut=Math.max(0,off), saut=Math.max(0,-off);
-  const queue=(eff==="eglise"?3.5:eff==="salle"?1.5:eff==="echo"?2.5:0);
-  const dur=Math.max(backBuf.duration, debut+voiceBuf.duration-saut)+0.3+queue;
-  const oc=new OfflineAudioContext(1,Math.ceil(dur*sr),sr);
-  const sb=oc.createBufferSource(); sb.buffer=backBuf; const gb=oc.createGain(); gb.gain.value=vf; sb.connect(gb); gb.connect(oc.destination); sb.start(0);
-  const sv=oc.createBufferSource(); sv.buffer=voiceBuf; const gv=oc.createGain(); gv.gain.value=vv; gv.connect(oc.destination);
-  chaineVoix(oc,sv,gv,eff,dose,sr); sv.start(debut,saut);
-  const out=await oc.startRendering(); const d=out.getChannelData(0);
-  let pic=0; for(let i=0;i<d.length;i++){const a=Math.abs(d[i]); if(a>pic)pic=a;}
-  if(pic>0.95){const g=0.95/pic; for(let i=0;i<d.length;i++)d[i]*=g;}
-  lastData=d; lastSr=sr;
-  const blob=wav16(d,sr); if(lastUrl) URL.revokeObjectURL(lastUrl); lastUrl=URL.createObjectURL(blob);
-  $("res").src=lastUrl; $("dl").href=lastUrl; $("resultat").style.display="block";
-  window.__mixDuree=dur;
-}
-$("chanter").onclick=demarrer; $("arreter").onclick=arreter; $("reprendre").onclick=reprendre;
-["vv","vf","eff","dose"].forEach(i=>$(i).addEventListener("change",melanger));
-$("dlmp3").addEventListener("click",telechargerMp3);
+
+/* ---------- branchements ---------- */
+$("chanter").onclick=demarrer; $("arreter").onclick=arreter; $("reprendre").onclick=reprendre; $("dlmp3").onclick=telechargerMp3;
+document.querySelectorAll(".fx,.at").forEach(e=>e.addEventListener("change",melanger));
 $("dec").addEventListener("change",()=>{ sauver(); melanger(); });
+$("dec").addEventListener("input",()=>{$("vdec").textContent=$("dec").value});
 document.querySelectorAll(".aj").forEach(b=>b.addEventListener("click",()=>ajuster(parseInt(b.dataset.d))));
 $("auto").addEventListener("click",()=>{ $("dec").value=autoMs; $("vdec").textContent=autoMs; try{localStorage.removeItem("mira_dec::"+profil)}catch(_){} $("info").textContent="Réglage automatique rétabli pour : "+typeAppareil+"."; melanger(); });
-$("dec").addEventListener("input",()=>{$("vdec").textContent=$("dec").value});
 boutons();
 </script></body></html>"""
 
 
-def html_karaoke(octets, mime):
-    """Page HTML autonome : un bouton lance musique + micro, puis melange dans le navigateur."""
-    return KARAOKE_HTML.replace("__B64__", base64.b64encode(octets).decode()).replace("__MIME__", mime)
+def gamme_pcs(cle):
+    """Notes (0-11) de la gamme d'une tonalite ABC (ex: 'G', 'Am'). Inconnue -> toutes les notes."""
+    try:
+        alt = _cle_vers_alterations(str(cle))
+        if not re.match(r"^[A-Ga-g]", str(cle).strip()):
+            return [1] * 12
+        pcs = [0] * 12
+        for lettre, base in NOTE_BASE.items():
+            pcs[(base + alt.get(lettre, 0)) % 12] = 1
+        return pcs
+    except Exception:
+        return [1] * 12
+
+
+def html_karaoke(octets, mime, bpm=100, pcs=None):
+    """Page HTML autonome : decompte, musique + micro, autotune, effets, melange dans le navigateur."""
+    pcs = pcs if pcs and len(pcs) == 12 else [1] * 12
+    return (KARAOKE_HTML.replace("__B64__", base64.b64encode(octets).decode())
+            .replace("__MIME__", mime).replace("__BPM__", str(int(max(30, min(240, bpm)))))
+            .replace("__PCS__", "[" + ",".join(str(int(x)) for x in pcs) + "]"))
 
 
 # ------------------------------------------------------- Claude (lecture)
@@ -1335,7 +1499,7 @@ def atelier_partition(client, modele):
                 wav = vers_wav(y)
                 mp3 = vers_mp3(wav)
                 mid_octets = ecrire_midi(midi, tp)
-            st.session_state["part_result"] = {"wav": wav, "mp3": mp3, "midi": mid_octets, "av": av,
+            st.session_state["part_result"] = {"wav": wav, "mp3": mp3, "midi": mid_octets, "av": av, "tempo": tp, "pcs": gamme_pcs(analyse["cle"]),
                                                "nom": f"{analyse['titre']} - {instrument}".replace("/", "-")}
         except Exception as e:
             st.error(f"Synthèse impossible : {e}")
@@ -1352,7 +1516,7 @@ def atelier_partition(client, modele):
         st.markdown("Mettez des **écouteurs**, puis appuyez sur **Chanter** : la musique et le micro démarrent ensemble. "
                     "Vous pouvez chanter plus longtemps que la musique. Une erreur ? **Reprendre** repart du début.")
         import streamlit.components.v1 as components
-        components.html(html_karaoke(res["mp3"] or res["wav"], "audio/mpeg" if res["mp3"] else "audio/wav"), height=720, scrolling=True)
+        components.html(html_karaoke(res["mp3"] or res["wav"], "audio/mpeg" if res["mp3"] else "audio/wav", res.get("tempo", 100), res.get("pcs")), height=980, scrolling=True)
         with st.expander("Méthode de secours (si le bouton Chanter ci-dessus ne marche pas)"):
             st.audio(res["mp3"] or res["wav"], format="audio/mp3" if res["mp3"] else "audio/wav")
             if not hasattr(st, "audio_input"):
