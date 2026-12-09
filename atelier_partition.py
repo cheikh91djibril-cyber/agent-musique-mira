@@ -1,0 +1,2050 @@
+"""Atelier partition de Mira.
+
+Lit une partition (photo -> ABC via Claude, texte en lettres/solfege, ABC, MIDI),
+puis la joue avec un instrument synthetique (piano, guitare, basse, violon, batterie).
+Aucune dependance autre que numpy, scipy, PIL (optionnel) et ffmpeg (optionnel, pour le MP3).
+"""
+import base64
+import io
+import re
+import struct
+import subprocess
+import tempfile
+import os
+import wave
+from fractions import Fraction
+
+import numpy as np
+
+SR = 22050
+MAX_SECONDES = 300
+MAX_NOTES = 4000
+
+INSTRUMENTS = ["Piano", "Guitare", "Basse", "Violon", "Batterie"]
+PROGRAMMES = {"Piano": 0, "Guitare": 24, "Basse": 33, "Violon": 40, "Batterie": 0}
+
+# ---------------------------------------------------------------- ABC
+
+NOTE_BASE = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+ORDRE_DIESES = "FCGDAEB"
+ORDRE_BEMOLS = "BEADGCF"
+TONIC_FIFTHS = {"C": 0, "G": 1, "D": 2, "A": 3, "E": 4, "B": 5, "F": -1}
+MODES = {"": 0, "maj": 0, "ion": 0, "m": -3, "min": -3, "aeo": -3,
+         "mix": -1, "dor": -2, "phr": -4, "lyd": 1, "loc": -5}
+TUPLET_Q = {2: 3, 3: 2, 4: 3, 5: 2, 6: 2, 7: 2, 8: 3, 9: 2}
+
+
+def _cle_vers_alterations(valeur):
+    """'G', 'Bb', 'F#m', 'D dor' -> dict lettre -> decalage (+1/-1)."""
+    v = valeur.strip().split("%")[0].strip()
+    m = re.match(r"^([A-Ga-g])([#b]?)\s*([A-Za-z]*)", v)
+    if not m or v.lower().startswith(("none", "hp", "hump")):
+        return {}
+    lettre, alt, mode = m.group(1).upper(), m.group(2), m.group(3).lower()[:3]
+    if mode.startswith("m") and mode not in ("mix",):
+        mode = "m"
+    quint = TONIC_FIFTHS[lettre] + (7 if alt == "#" else -7 if alt == "b" else 0)
+    quint += MODES.get(mode, 0)
+    quint = max(-7, min(7, quint))
+    res = {}
+    if quint > 0:
+        for c in ORDRE_DIESES[:quint]:
+            res[c] = 1
+    elif quint < 0:
+        for c in ORDRE_BEMOLS[:-quint]:
+            res[c] = -1
+    return res
+
+
+def _fraction_longueur(s, i):
+    """Lit une longueur ABC (3, /2, 3/2, //) a partir de s[i]. Retourne (Fraction, i)."""
+    num = ""
+    while i < len(s) and s[i].isdigit():
+        num += s[i]
+        i += 1
+    n = int(num) if num else 1
+    d = 1
+    while i < len(s) and s[i] == "/":
+        i += 1
+        dd = ""
+        while i < len(s) and s[i].isdigit():
+            dd += s[i]
+            i += 1
+        d = int(dd) if dd else d * 2
+    return Fraction(n, max(d, 1)), i
+
+
+def lire_abc(abc):
+    """Analyse un texte ABC. Retourne un dict: events, accords, tempo, meter, barres, avertissements..."""
+    avert = []
+    titre = ""
+    meter = (4, 4)
+    tempo = None
+    L = None
+    alter = {}
+    cle_txt = "C"
+    voix_vue = None
+    voix_ignoree = False
+    multi_voix = False
+
+    events = []        # [debut, duree, hauteur, velocite]
+    accords = []       # [(debut, symbole)]
+    barres = [0.0]
+    t = 0.0
+    bar_acc = {}
+    ties = {}          # hauteur -> index d'evenement
+    tuplet = [0, 1.0]  # restant, facteur
+    facteur_suivant = 1.0
+    derniere = None    # (indices des evenements, duree)
+    rep_debut = (0, 0.0, 0)  # index event, temps, index accord
+
+    def longueur_defaut():
+        return L if L is not None else (Fraction(1, 16) if meter[0] / meter[1] < 0.75 else Fraction(1, 8))
+
+    def traiter_champ(lettre, val):
+        nonlocal titre, meter, tempo, L, alter, cle_txt
+        val = val.strip()
+        if lettre == "T" and not titre:
+            titre = val
+        elif lettre == "M":
+            if val.upper().startswith("C|"):
+                meter = (2, 2)
+            elif val.upper().startswith("C"):
+                meter = (4, 4)
+            else:
+                mm = re.match(r"(\d+)\s*/\s*(\d+)", val)
+                if mm:
+                    meter = (int(mm.group(1)), int(mm.group(2)))
+        elif lettre == "L":
+            mm = re.match(r"(\d+)\s*/\s*(\d+)", val)
+            if mm and int(mm.group(2)) > 0:
+                L = Fraction(int(mm.group(1)), int(mm.group(2)))
+        elif lettre == "Q":
+            mm = re.search(r"(\d+)\s*/\s*(\d+)\s*=\s*(\d+)", val)
+            if mm:
+                tempo = float(mm.group(3)) * (int(mm.group(1)) / int(mm.group(2))) * 4
+            else:
+                mm = re.search(r"(\d+)", val)
+                if mm:
+                    tempo = float(mm.group(1))
+        elif lettre == "K":
+            cle_txt = val.split()[0] if val else "C"
+            alter = _cle_vers_alterations(val)
+
+    def hauteur(acc, lettre, octave_delta, minuscule):
+        octv = 5 if minuscule else 4
+        octv += octave_delta
+        cle = (lettre, octv)
+        if acc == "=":
+            bar_acc[cle] = 0
+        elif acc:
+            bar_acc[cle] = (1 if acc[0] == "^" else -1) * len(acc)
+        dec = bar_acc.get(cle, alter.get(lettre, 0))
+        return 12 * (octv + 1) + NOTE_BASE[lettre] + dec
+
+    lignes = abc.replace("\r", "").split("\n")
+    for ligne in lignes:
+        brut = ligne.split("%")[0].rstrip()
+        if not brut.strip():
+            continue
+        mf = re.match(r"^\s*([A-Za-z]):\s*(.*)$", brut)
+        if mf and not brut.lstrip().startswith(('"', "[")):
+            lettre, val = mf.group(1), mf.group(2)
+            if lettre == "V":
+                vid = val.split()[0] if val.split() else ""
+                if voix_vue is None:
+                    voix_vue = vid
+                voix_ignoree = vid != voix_vue
+                if voix_ignoree:
+                    multi_voix = True
+            else:
+                traiter_champ(lettre, val)
+            continue
+        if voix_ignoree:
+            continue
+        s = brut
+        i = 0
+        n = len(s)
+        while i < n:
+            c = s[i]
+            if c in " \t":
+                i += 1
+                continue
+            if c == '"':
+                j = s.find('"', i + 1)
+                if j < 0:
+                    break
+                sym = s[i + 1:j].strip()
+                if sym and sym[0] in "ABCDEFG":
+                    accords.append((t, sym))
+                i = j + 1
+                continue
+            if c == "!" or c == "+":
+                j = s.find(c, i + 1)
+                i = j + 1 if j > 0 else i + 1
+                continue
+            if c == "{":
+                j = s.find("}", i)
+                i = j + 1 if j > 0 else n
+                continue
+            if c == "(" and i + 1 < n and s[i + 1].isdigit():
+                m = re.match(r"\((\d)(?::(\d+))?(?::(\d+))?", s[i:])
+                p_ = int(m.group(1))
+                q = int(m.group(2)) if m.group(2) else TUPLET_Q.get(p_, 2)
+                r = int(m.group(3)) if m.group(3) else p_
+                tuplet = [r, q / p_]
+                i += len(m.group(0))
+                continue
+            if c in "():.~HLMOPSTuv\\" and s[i:i + 2] != ":|":
+                i += 1
+                continue
+            if i >= n:
+                break
+            c = s[i]
+            two = s[i:i + 2]
+            if two in ("|:", "::", ":|") or c == "|" or (c == "[" and two == "[|"):
+                if two == ":|" or two == "::":
+                    a, ta, ac = rep_debut
+                    copie = [list(e) for e in events[a:]]
+                    copie_ac = list(accords[ac:])
+                    d = t - ta
+                    if d > 0:
+                        if t - barres[-1] > 1e-9:
+                            barres.append(t)
+                        for bt in [x for x in barres if ta + 1e-9 < x <= t + 1e-9]:
+                            barres.append(bt + d)
+                        for e in copie:
+                            events.append([e[0] + d, e[1], e[2], e[3]])
+                        for (tt, sy) in copie_ac:
+                            accords.append((tt + d, sy))
+                        t += d
+                        bar_acc = {}
+                if two in ("|:", "::"):
+                    rep_debut = (len(events), t, len(accords))
+                if two in ("|:", "::", ":|", "[|", "||", "|]"):
+                    i += 2
+                else:
+                    i += 1
+                if t - barres[-1] > 1e-9:
+                    barres.append(t)
+                bar_acc = {}
+                ties = {}
+                while i < n and (s[i].isdigit() or s[i] in "[]") and not (s[i] == "[" and i + 1 < n and s[i + 1] in "ABCDEFGabcdefg^_="):
+                    i += 1
+                continue
+            if c == "[":
+                m = re.match(r"\[([A-Za-z]):([^\]]*)\]", s[i:])
+                if m:
+                    if m.group(1) in "MLKQ":
+                        traiter_champ(m.group(1), m.group(2))
+                    i += len(m.group(0))
+                    continue
+                if i + 1 < n and s[i + 1].isdigit():
+                    i += 2
+                    continue
+                j = s.find("]", i)
+                if j < 0:
+                    i += 1
+                    continue
+                interieur = s[i + 1:j]
+                k = 0
+                hauts = []
+                dur_prem = None
+                while k < len(interieur):
+                    ch = interieur[k]
+                    if ch in "^_=" or ch in "ABCDEFGabcdefg":
+                        acc = ""
+                        while k < len(interieur) and interieur[k] in "^_=":
+                            acc += interieur[k]
+                            k += 1
+                        if k >= len(interieur) or interieur[k] not in "ABCDEFGabcdefg":
+                            continue
+                        lettre = interieur[k].upper()
+                        mini = interieur[k].islower()
+                        k += 1
+                        od = 0
+                        while k < len(interieur) and interieur[k] in ",'":
+                            od += 1 if interieur[k] == "'" else -1
+                            k += 1
+                        fr, k = _fraction_longueur(interieur, k)
+                        if dur_prem is None:
+                            dur_prem = fr
+                        hauts.append(hauteur(acc, lettre, od, mini))
+                    else:
+                        k += 1
+                fr_ext, i = _fraction_longueur(s, j + 1)
+                dl = longueur_defaut()
+                if dur_prem is None:
+                    dur_prem = Fraction(1)
+                dur = float(dur_prem * fr_ext * dl) * 4
+                dur *= facteur_suivant
+                facteur_suivant = 1.0
+                if tuplet[0] > 0:
+                    dur *= tuplet[1]
+                    tuplet[0] -= 1
+                idx = []
+                for h in hauts:
+                    if h in ties:
+                        events[ties[h]][1] += dur
+                        idx.append(ties[h])
+                        del ties[h]
+                    else:
+                        events.append([t, dur, h, 0.8])
+                        idx.append(len(events) - 1)
+                t += dur
+                if i < n and s[i] == "-":
+                    for h, ix in zip(hauts, idx):
+                        ties[h] = ix
+                    i += 1
+                derniere = (idx, dur)
+                continue
+            if c in "^_=" or c in "ABCDEFGabcdefgzZxX":
+                acc = ""
+                while i < n and s[i] in "^_=":
+                    acc += s[i]
+                    i += 1
+                if i >= n:
+                    break
+                ch = s[i]
+                i += 1
+                od = 0
+                if ch in "zZxX":
+                    pass
+                elif ch in "ABCDEFGabcdefg":
+                    while i < n and s[i] in ",'":
+                        od += 1 if s[i] == "'" else -1
+                        i += 1
+                else:
+                    continue
+                fr, i = _fraction_longueur(s, i)
+                dur = float(fr * longueur_defaut()) * 4
+                if ch in "Zz" and ch == "Z":
+                    dur = float(fr) * meter[0] * 4 / meter[1]
+                dur *= facteur_suivant
+                facteur_suivant = 1.0
+                if tuplet[0] > 0:
+                    dur *= tuplet[1]
+                    tuplet[0] -= 1
+                if ch in "zZxX":
+                    t += dur
+                    derniere = ([], dur)
+                    ties = {}
+                else:
+                    h = hauteur(acc, ch.upper(), od, ch.islower())
+                    if h in ties:
+                        events[ties[h]][1] += dur
+                        ix = ties.pop(h)
+                    else:
+                        events.append([t, dur, h, 0.8])
+                        ix = len(events) - 1
+                    t += dur
+                    if i < n and s[i] == "-":
+                        ties[h] = ix
+                        i += 1
+                    derniere = ([ix], dur)
+                # rythme pointe
+                while i < n and s[i] == " ":
+                    j = i
+                    while j < n and s[j] == " ":
+                        j += 1
+                    if j < n and s[j] in "<>":
+                        i = j
+                    break
+                if i < n and s[i] in "<>":
+                    sens = s[i]
+                    i += 1
+                    if derniere:
+                        idx, d0 = derniere
+                        if sens == ">":
+                            nd, fs = d0 * 1.5, 0.5
+                        else:
+                            nd, fs = d0 * 0.5, 1.5
+                        for ix in idx:
+                            events[ix][1] += nd - d0
+                        t += nd - d0
+                        facteur_suivant = fs
+                continue
+            i += 1
+
+    if t - barres[-1] > 1e-9:
+        barres.append(t)
+
+    # verification des mesures
+    longueur_mesure = meter[0] * 4 / meter[1]
+    if meter[1] in (8,) and meter[0] % 3 == 0 and meter[0] > 3:
+        pass
+    problemes = []
+    for k in range(len(barres) - 1):
+        d = barres[k + 1] - barres[k]
+        if k == 0 and d < longueur_mesure - 1e-6:
+            continue  # levee possible
+        if k == len(barres) - 2 and d < longueur_mesure - 1e-6:
+            continue  # derniere mesure incomplete tolerable
+        if abs(d - longueur_mesure) > 0.02:
+            problemes.append((k + 1, round(d, 3)))
+    if multi_voix:
+        avert.append("Plusieurs voix détectées : seule la première est jouée.")
+    if not events:
+        avert.append("Aucune note trouvée dans le texte ABC.")
+    if len(events) > MAX_NOTES:
+        avert.append(f"Partition très longue : seules les {MAX_NOTES} premières notes sont gardées.")
+        events = events[:MAX_NOTES]
+    events.sort(key=lambda e: (e[0], e[2]))
+    return {
+        "titre": titre or "Partition", "events": [tuple(e) for e in events],
+        "accords": sorted(accords), "tempo": tempo or 100.0, "tempo_indique": tempo is not None,
+        "meter": meter, "cle": cle_txt, "barres": barres,
+        "mesure_beats": longueur_mesure, "mesures_suspectes": problemes,
+        "avertissements": avert,
+    }
+
+
+# ------------------------------------------------- texte lettres / solfege
+
+SOLFEGE = {"do": "C", "re": "D", "ré": "D", "mi": "E", "fa": "F", "sol": "G", "la": "A", "si": "B", "ti": "B"}
+_TOKEN = re.compile(r"^(sol|do|re|ré|mi|fa|la|si|ti|[a-g])([#b♯♭]?)(\d)?(?:[:/*x]([\d.]+))?$", re.I)
+_REPOS = re.compile(r"^(r|z|-|_|silence|pause|soupir)(?:[:/*x]([\d.]+))?$", re.I)
+
+
+def texte_vers_abc(texte, tempo=100, mesure="4/4"):
+    """Convertit 'do re mi:2 sol#4 r fa' en ABC (L:1/4). Retourne (abc, avertissements)."""
+    avert = []
+    sorties = []
+    for tok in re.split(r"[\s,;|]+", texte.strip()):
+        if not tok:
+            continue
+        mr = _REPOS.match(tok)
+        if mr:
+            sorties.append("z" + _long_abc(mr.group(2)))
+            continue
+        m = _TOKEN.match(tok)
+        if not m:
+            avert.append(f"« {tok} » non reconnu, ignoré.")
+            continue
+        nom, alt, octv, dur = m.groups()
+        lettre = SOLFEGE.get(nom.lower(), nom.upper())
+        octv = int(octv) if octv else 4
+        acc = "^" if alt in ("#", "♯") else "_" if alt in ("b", "♭") else "="
+        if octv >= 5:
+            corps = lettre.lower() + "'" * (octv - 5)
+        else:
+            corps = lettre + "," * (4 - octv)
+        sorties.append(acc + corps + _long_abc(dur))
+    entete = f"X:1\nT:Texte\nM:{mesure}\nL:1/4\nQ:1/4={int(tempo)}\nK:C\n"
+    return entete + " ".join(sorties) + " |]\n", avert
+
+
+def _long_abc(txt):
+    if not txt:
+        return ""
+    try:
+        fr = Fraction(float(txt)).limit_denominator(8)
+    except Exception:
+        return ""
+    if fr == 1:
+        return ""
+    if fr.denominator == 1:
+        return str(fr.numerator)
+    return f"{fr.numerator if fr.numerator != 1 else ''}/{fr.denominator}"
+
+
+# ------------------------------------------------------------------ MIDI
+
+def _vlq(n):
+    out = [n & 0x7F]
+    n >>= 7
+    while n:
+        out.append((n & 0x7F) | 0x80)
+        n >>= 7
+    return bytes(reversed(out))
+
+
+def ecrire_midi(couches, tempo):
+    """couches: liste de dict {events:[(debut,duree,hauteur,vel)], canal:int, programme:int}."""
+    tpq = 480
+    pistes = []
+    meta = _vlq(0) + b"\xff\x51\x03" + int(60000000 / tempo).to_bytes(3, "big")
+    pistes.append(meta + _vlq(0) + b"\xff\x2f\x00")
+    for c in couches:
+        ev = []
+        canal = c["canal"]
+        if canal != 9:
+            ev.append((0, 0, bytes([0xC0 | canal, c["programme"] & 0x7F])))
+        for (d, du, h, v) in c["events"]:
+            h = int(max(0, min(127, h)))
+            vv = int(max(1, min(127, v * 127)))
+            a = int(round(d * tpq))
+            b = a + max(1, int(round(du * tpq)))
+            ev.append((a, 1, bytes([0x90 | canal, h, vv])))
+            ev.append((b, 0, bytes([0x80 | canal, h, 0])))
+        ev.sort(key=lambda x: (x[0], x[1]))
+        data = b""
+        prec = 0
+        for (tk, _, msg) in ev:
+            data += _vlq(tk - prec) + msg
+            prec = tk
+        data += _vlq(0) + b"\xff\x2f\x00"
+        pistes.append(data)
+    out = b"MThd" + struct.pack(">IHHH", 6, 1, len(pistes), tpq)
+    for p in pistes:
+        out += b"MTrk" + struct.pack(">I", len(p)) + p
+    return out
+
+
+def lire_midi(octets):
+    """Lit un fichier MIDI. Retourne (events, tempo, avertissements)."""
+    avert = []
+    if octets[:4] != b"RIFF" and octets[:4] != b"MThd":
+        raise ValueError("Ce fichier n'est pas un MIDI valide.")
+    if octets[:4] == b"RIFF":
+        k = octets.find(b"MThd")
+        if k < 0:
+            raise ValueError("Ce fichier n'est pas un MIDI valide.")
+        octets = octets[k:]
+    _, longueur, fmt, ntr, division = struct.unpack(">4sIHHH", octets[:14])
+    if division & 0x8000:
+        raise ValueError("Format de temps MIDI (SMPTE) non géré.")
+    pos = 8 + longueur
+    notes = []
+    tempo = None
+    for _ in range(ntr):
+        if pos + 8 > len(octets):
+            break
+        tag, ln = struct.unpack(">4sI", octets[pos:pos + 8])
+        data = octets[pos + 8:pos + 8 + ln]
+        pos += 8 + ln
+        if tag != b"MTrk":
+            continue
+        i = 0
+        tick = 0
+        statut = 0
+        actives = {}
+        while i < len(data):
+            delta = 0
+            while True:
+                b = data[i]
+                i += 1
+                delta = (delta << 7) | (b & 0x7F)
+                if not b & 0x80:
+                    break
+            tick += delta
+            b = data[i]
+            if b == 0xFF:
+                typ = data[i + 1]
+                i += 2
+                ln2 = 0
+                while True:
+                    bb = data[i]
+                    i += 1
+                    ln2 = (ln2 << 7) | (bb & 0x7F)
+                    if not bb & 0x80:
+                        break
+                corps = data[i:i + ln2]
+                i += ln2
+                if typ == 0x51 and tempo is None and len(corps) == 3:
+                    tempo = 60000000 / int.from_bytes(corps, "big")
+                continue
+            if b in (0xF0, 0xF7):
+                i += 1
+                ln2 = 0
+                while True:
+                    bb = data[i]
+                    i += 1
+                    ln2 = (ln2 << 7) | (bb & 0x7F)
+                    if not bb & 0x80:
+                        break
+                i += ln2
+                continue
+            if b & 0x80:
+                statut = b
+                i += 1
+            typ = statut & 0xF0
+            canal = statut & 0x0F
+            if typ in (0xC0, 0xD0):
+                i += 1
+            else:
+                d1, d2 = data[i], data[i + 1]
+                i += 2
+                if typ == 0x90 and d2 > 0:
+                    actives[(canal, d1)] = (tick, d2)
+                elif typ == 0x80 or (typ == 0x90 and d2 == 0):
+                    st = actives.pop((canal, d1), None)
+                    if st and canal != 9:
+                        notes.append((st[0] / division, max(0.05, (tick - st[0]) / division), d1, st[1] / 127))
+                    elif st and canal == 9:
+                        notes.append((st[0] / division, max(0.05, (tick - st[0]) / division), d1, st[1] / 127))
+    notes.sort()
+    if not notes:
+        avert.append("Aucune note trouvée dans ce MIDI.")
+    return notes[:MAX_NOTES], tempo or 100.0, avert
+
+
+# ---------------------------------------------------------------- accords
+
+_INTERV = [
+    ("dim7", [0, 3, 6, 9]), ("dim", [0, 3, 6]), ("aug", [0, 4, 8]), ("+", [0, 4, 8]),
+    ("m7b5", [0, 3, 6, 10]), ("maj7", [0, 4, 7, 11]), ("M7", [0, 4, 7, 11]),
+    ("m7", [0, 3, 7, 10]), ("m6", [0, 3, 7, 9]), ("min", [0, 3, 7]),
+    ("sus4", [0, 5, 7]), ("sus2", [0, 2, 7]), ("sus", [0, 5, 7]),
+    ("7", [0, 4, 7, 10]), ("9", [0, 4, 7, 10, 14]), ("6", [0, 4, 7, 9]), ("m", [0, 3, 7]),
+]
+
+
+def decoder_accord(sym):
+    """'Am7', 'F#', 'C/E' -> (racine_pc, [intervalles], basse_pc)."""
+    m = re.match(r"^([A-G])([#b]?)([^/]*)(?:/([A-G])([#b]?))?$", sym.strip())
+    if not m:
+        return None
+    pc = (NOTE_BASE[m.group(1)] + (1 if m.group(2) == "#" else -1 if m.group(2) == "b" else 0)) % 12
+    reste = m.group(3).strip("()")
+    inter = [0, 4, 7]
+    for nom, iv in _INTERV:
+        if reste.startswith(nom):
+            inter = iv
+            break
+    basse = pc
+    if m.group(4):
+        basse = (NOTE_BASE[m.group(4)] + (1 if m.group(5) == "#" else -1 if m.group(5) == "b" else 0)) % 12
+    return pc, inter, basse
+
+
+# -------------------------------------------------------------- synthese
+
+_RNG = np.random.default_rng(7)
+
+TIMBRES = {
+    "Piano": ["Classique", "Brillant", "Doux", "Piano électrique", "Orgue"],
+    "Guitare": ["Acier", "Nylon", "Électrique claire", "Électrique saturée"],
+    "Basse": ["Doigts", "Slap", "Synthé"],
+    "Violon": ["Legato", "Pizzicato", "Staccato", "Cordes douces"],
+    "Batterie": ["Rock", "Afro", "Électronique (808)"],
+}
+STYLES_ACCOMPAGNEMENT = ["Plaqués", "Tenus", "Arpèges", "Rythme guitare"]
+INSTR_ACCORDS = ["Piano", "Guitare", "Violon"]
+PROGRAMMES_TIMBRE = {
+    ("Piano", "Classique"): 0, ("Piano", "Brillant"): 1, ("Piano", "Doux"): 0, ("Piano", "Piano électrique"): 4, ("Piano", "Orgue"): 19,
+    ("Guitare", "Acier"): 25, ("Guitare", "Nylon"): 24, ("Guitare", "Électrique claire"): 27, ("Guitare", "Électrique saturée"): 30,
+    ("Basse", "Doigts"): 33, ("Basse", "Slap"): 36, ("Basse", "Synthé"): 38,
+    ("Violon", "Legato"): 40, ("Violon", "Pizzicato"): 45, ("Violon", "Staccato"): 40, ("Violon", "Cordes douces"): 48,
+}
+NOMS_PC = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+
+
+def timbre_valide(instrument, timbre):
+    liste = TIMBRES.get(instrument, [])
+    return timbre if timbre in liste else (liste[0] if liste else None)
+
+
+def _freq(h):
+    return 440.0 * 2 ** ((h - 69) / 12.0)
+
+
+def _tvec(n):
+    return np.arange(n) / SR
+
+
+def _release(t, dur, taux):
+    return np.where(t < dur, 1.0, np.exp(-(t - dur) * taux))
+
+
+def synth_piano(h, dur, vel, style="Classique"):
+    f = _freq(h)
+    if style == "Orgue":
+        n = int((dur + 0.12) * SR)
+        t = _tvec(n)
+        y = np.zeros(n)
+        for k, a in ((1, 1.0), (2, 0.8), (3, 0.6), (4, 0.5), (6, 0.3), (8, 0.25)):
+            if f * k < SR * 0.45:
+                y += a * np.sin(2 * np.pi * f * k * t)
+        y *= np.minimum(1, t / 0.01) * _release(t, dur, 28.0)
+        y += 0.05 * _RNG.standard_normal(n) * np.exp(-t * 300)
+        return y * vel * 0.2
+    n = int((dur + 0.5) * SR)
+    t = _tvec(n)
+    y = np.zeros(n)
+    if style == "Piano électrique":
+        y += np.sin(2 * np.pi * f * t) * np.exp(-t * 1.3)
+        if f * 2 < SR * 0.45:
+            y += 0.35 * np.sin(2 * np.pi * 2 * f * t) * np.exp(-t * 2.2)
+        if f * 4 < SR * 0.45:
+            y += 0.18 * np.sin(2 * np.pi * 4 * f * t) * np.exp(-t * 7)
+        if f * 7.1 < SR * 0.45:
+            y += 0.05 * np.sin(2 * np.pi * 7.1 * f * t) * np.exp(-t * 18)
+        y *= np.minimum(1, t / 0.004) * _release(t, dur, 10.0)
+        return y * vel * 0.55
+    nk, expo, d0, dk = {"Classique": (9, 1.15, 0.9, 0.55), "Brillant": (14, 0.8, 0.8, 0.35),
+                        "Doux": (4, 1.7, 0.9, 0.4)}.get(style, (9, 1.15, 0.9, 0.55))
+    for k in range(1, nk + 1):
+        fk = f * k * (1 + 0.0003 * k * k)
+        if fk > SR * 0.45:
+            break
+        d = d0 + dk * k + max(0.0, f - 250) / 500
+        y += (1.0 / k ** expo) * np.sin(2 * np.pi * fk * t) * np.exp(-t * d)
+    y *= np.minimum(1, t / 0.004) * _release(t, dur, 9.0)
+    return y * vel * (0.5 if style != "Brillant" else 0.4)
+
+
+def synth_guitare(h, dur, vel, style="Acier"):
+    f = _freq(h)
+    n = int((dur + 0.4) * SR)
+    t = _tvec(n)
+    nk, expo, d0, dk, bruit = {"Acier": (11, 1.0, 2.2, 0.8, 0.25), "Nylon": (7, 1.5, 1.6, 0.6, 0.1),
+                               "Électrique claire": (14, 0.9, 1.0, 0.45, 0.15),
+                               "Électrique saturée": (14, 0.9, 0.9, 0.4, 0.1)}.get(style, (11, 1.0, 2.2, 0.8, 0.25))
+    y = np.zeros(n)
+    for k in range(1, nk + 1):
+        fk = f * k
+        if fk > SR * 0.45:
+            break
+        y += (1.0 / k ** expo) * np.sin(2 * np.pi * fk * t + 0.3 * k) * np.exp(-t * (d0 + dk * k))
+    b = np.convolve(_RNG.standard_normal(n), np.ones(4) / 4, mode="same")
+    y += bruit * b * np.exp(-t * 90)
+    if style == "Électrique saturée":
+        pic = float(np.max(np.abs(y))) + 1e-9
+        y = np.tanh(4.0 * y / pic) * 0.8
+    y *= np.minimum(1, t / 0.002) * _release(t, dur, 14.0)
+    return y * vel * 0.55
+
+
+def synth_basse(h, dur, vel, style="Doigts"):
+    f = _freq(h)
+    n = int((dur + 0.3) * SR)
+    t = _tvec(n)
+    y = np.zeros(n)
+    if style == "Slap":
+        for k in range(1, 11):
+            if f * k > SR * 0.45:
+                break
+            y += (1.0 / k ** 0.7) * np.sin(2 * np.pi * f * k * t) * np.exp(-t * (3 + 0.9 * k))
+        y += 0.3 * _RNG.standard_normal(n) * np.exp(-t * 250)
+        y *= np.minimum(1, t / 0.002) * _release(t, dur, 22.0)
+        return y * vel * 0.5
+    if style == "Synthé":
+        for k in (1, 3, 5, 7, 9):
+            if f * k < SR * 0.45:
+                y += (1.0 / k) * np.sin(2 * np.pi * f * k * t) * np.exp(-t * 0.8)
+        y += 0.4 * np.sin(2 * np.pi * f * 0.5 * t) * np.exp(-t * 0.8)
+        y *= np.minimum(1, t / 0.01) * _release(t, dur, 16.0)
+        return y * vel * 0.5
+    for k, a in enumerate([1.0, 0.55, 0.28, 0.14, 0.07], 1):
+        if f * k > SR * 0.45:
+            break
+        y += a * np.sin(2 * np.pi * f * k * t) * np.exp(-t * (1.2 + 0.6 * k))
+    y *= np.minimum(1, t / 0.008) * _release(t, dur, 18.0)
+    return y * vel * 0.8
+
+
+def _archet(f, dur, att, vib, expo, rel, detunes=(0.0,)):
+    n = int((dur + 0.25) * SR)
+    t = _tvec(n)
+    rampe = np.clip((t - 0.12) / 0.25, 0, 1)
+    y = np.zeros(n)
+    for dt in detunes:
+        ff = f * (1 + dt)
+        phase = 2 * np.pi * ff * (t - rampe * vib / (2 * np.pi * 5.5) * np.cos(2 * np.pi * 5.5 * t))
+        for k in range(1, 14):
+            if ff * k > SR * 0.45:
+                break
+            y += (1.0 / k ** expo) * np.sin(k * phase)
+    y += 0.02 * _RNG.standard_normal(n)
+    y *= np.minimum(1, t / att) * (0.85 + 0.15 * np.exp(-t * 0.5)) * _release(t, dur, rel)
+    return y / len(detunes)
+
+
+def synth_violon(h, dur, vel, style="Legato"):
+    f = _freq(h)
+    if style == "Pizzicato":
+        n = int(0.7 * SR)
+        t = _tvec(n)
+        y = np.zeros(n)
+        for k in range(1, 9):
+            if f * k > SR * 0.45:
+                break
+            y += (1.0 / k ** 1.1) * np.sin(2 * np.pi * f * k * t) * np.exp(-t * (6 + 1.5 * k))
+        y *= np.minimum(1, t / 0.001)
+        return y * vel * 0.5
+    if style == "Staccato":
+        return _archet(f, min(dur, 0.18), 0.02, 0.005, 0.95, 30.0) * vel * 0.28
+    if style == "Cordes douces":
+        return _archet(f, dur, 0.18, 0.004, 1.3, 10.0, detunes=(-0.003, 0.003)) * vel * 0.3
+    return _archet(f, dur, 0.05, 0.007, 0.95, 14.0) * vel * 0.28
+
+
+def synth_batterie(kind, vel, kit="Rock"):
+    k808 = kit.startswith("Électronique")
+    afro = kit == "Afro"
+    if kind == "kick":
+        n = int((0.9 if k808 else 0.3 if afro else 0.4) * SR)
+        t = _tvec(n)
+        if k808:
+            fr = 42 + 90 * np.exp(-t * 18)
+            y = np.sin(2 * np.pi * np.cumsum(fr) / SR) * np.exp(-t * 3.2)
+        elif afro:
+            fr = 70 + 120 * np.exp(-t * 35)
+            y = np.sin(2 * np.pi * np.cumsum(fr) / SR) * np.exp(-t * 12)
+        else:
+            fr = 48 + 110 * np.exp(-t * 28)
+            y = np.sin(2 * np.pi * np.cumsum(fr) / SR) * np.exp(-t * 8) + 0.15 * _RNG.standard_normal(n) * np.exp(-t * 120)
+        return y * vel * 0.95
+    if kind == "snare":
+        n = int((0.3 if k808 else 0.2 if afro else 0.28) * SR)
+        t = _tvec(n)
+        if k808:
+            y = np.zeros(n)
+            for d in (0.0, 0.010, 0.021):
+                m = (t >= d)
+                y += _RNG.standard_normal(n) * np.where(m, np.exp(-np.maximum(t - d, 0) * 25), 0) * 0.3
+            y += _RNG.standard_normal(n) * np.exp(-t * 12) * 0.3 + np.sin(2 * np.pi * 180 * t) * np.exp(-t * 20) * 0.3
+        elif afro:
+            y = _RNG.standard_normal(n) * np.exp(-t * 28) * 0.35 + np.sin(2 * np.pi * 260 * t) * np.exp(-t * 30) * 0.6
+        else:
+            y = _RNG.standard_normal(n) * np.exp(-t * 17) * 0.55 + np.sin(2 * np.pi * 190 * t) * np.exp(-t * 28) * 0.5
+        return y * vel * 0.8
+    ouvert = kind == "hat_open"
+    n = int((0.3 if ouvert else 0.08) * SR)
+    t = _tvec(n)
+    bruit = np.diff(_RNG.standard_normal(n + 1))
+    taux = (11 if ouvert else 65) * (1.6 if k808 else 1.0)
+    return bruit * np.exp(-t * taux) * 0.35 * vel
+
+
+def sorte_percussion(h):
+    if h < 57:
+        return "kick"
+    if h < 68:
+        return "snare"
+    if h < 80:
+        return "hat"
+    return "hat_open"
+
+
+PLAGES = {"Guitare": (40, 88), "Basse": (28, 55), "Violon": (55, 100), "Piano": (21, 108)}
+
+
+def _replier(h, instrument):
+    lo, hi = PLAGES.get(instrument, (0, 127))
+    while h < lo:
+        h += 12
+    while h > hi:
+        h -= 12
+    return h
+
+
+def _synth_note(instrument, h, dur, vel, timbre=None):
+    st = timbre_valide(instrument, timbre)
+    if instrument == "Piano":
+        return synth_piano(h, dur, vel, st)
+    if instrument == "Guitare":
+        return synth_guitare(h, dur, vel, st)
+    if instrument == "Basse":
+        return synth_basse(h, dur, vel, st)
+    if instrument == "Violon":
+        return synth_violon(h, dur, vel, st)
+    return synth_batterie(sorte_percussion(h), vel, st or "Rock")
+
+
+def _programme(instrument, timbre):
+    return PROGRAMMES_TIMBRE.get((instrument, timbre_valide(instrument, timbre)), PROGRAMMES.get(instrument, 0))
+
+
+# ------------------------------------------------------------ accords
+
+def grille_vers_accords(texte, mesure_beats, fin_beats, repeter=True):
+    """'C Am F:2 G' -> [(debut_en_temps, symbole)]. Sans duree : une mesure. Retourne (liste, symboles_invalides)."""
+    seq, invalides = [], []
+    for tk in [x for x in re.split(r"[\s|,;]+", (texte or "").strip()) if x]:
+        sym, _, d = tk.partition(":")
+        if not decoder_accord(sym):
+            invalides.append(tk)
+            continue
+        try:
+            dur = float(d) if d else mesure_beats
+        except ValueError:
+            dur = mesure_beats
+        seq.append((sym, max(0.25, dur)))
+    if not seq:
+        return [], invalides
+    out, t = [], 0.0
+    while t < fin_beats - 1e-6:
+        for sym, dur in seq:
+            if t >= fin_beats - 1e-6:
+                break
+            out.append((t, sym))
+            t += dur
+        if not repeter:
+            break
+    if t < fin_beats - 1e-6:
+        out.append((t, None))
+    return out, invalides
+
+
+def harmoniser_auto(analyse, fin_beats):
+    """Propose un accord par mesure a partir des notes de la melodie et de la tonalite (simple, a verifier a l'oreille)."""
+    pcs = gamme_pcs(analyse.get("cle", "?"))
+    gamme = [i for i in range(12) if pcs[i]]
+    if len(gamme) != 7 or not analyse["events"]:
+        return []
+    m = re.match(r"^\s*([A-Ga-g])([#b]?)", str(analyse.get("cle", "")))
+    tonique = (NOTE_BASE[m.group(1).upper()] + (1 if m.group(2) == "#" else -1 if m.group(2) == "b" else 0)) % 12 if m else gamme[0]
+    accords = []
+    for i, racine in enumerate(gamme):
+        tierce, quinte = gamme[(i + 2) % 7], gamme[(i + 4) % 7]
+        a, b = (tierce - racine) % 12, (quinte - racine) % 12
+        suffixe = "m" if (a, b) == (3, 7) else "dim" if (a, b) == (3, 6) else "aug" if (a, b) == (4, 8) else ""
+        accords.append((NOMS_PC[racine] + suffixe, racine, tierce, quinte))
+    mb = analyse["mesure_beats"] or 4.0
+    bornes = [x for x in analyse.get("barres", [])]
+    if len(bornes) < 2:
+        bornes = list(np.arange(0, fin_beats + mb, mb))
+    sous_dominante = (tonique + 5) % 12
+    bonus_deg = {tonique: 0.6, (tonique + 7) % 12: 0.45, sous_dominante: 0.35, (tonique + 9) % 12: 0.15, (tonique + 2) % 12: 0.1}
+    res, precedent = [], None
+    for k in range(len(bornes) - 1):
+        a0, a1 = bornes[k], bornes[k + 1]
+        dans = [e for e in analyse["events"] if a0 - 1e-9 <= e[0] < a1 - 1e-9]
+        poids = np.zeros(12)
+        for j, (d, du, h, v) in enumerate(dans):
+            mult = 2.0 if (j == 0 or j == len(dans) - 1) else 1.0
+            poids[int(h) % 12] += min(a1, d + du) - d if min(a1, d + du) > d else 0
+            if mult > 1:
+                poids[int(h) % 12] += (min(a1, d + du) - d) if min(a1, d + du) > d else 0
+        if poids.sum() <= 0:
+            choix = precedent
+        else:
+            meilleur, bscore = None, -1e9
+            for (nom, r, t3, q5) in accords:
+                dans_accord = poids[r] * 1.1 + poids[t3] + poids[q5]
+                hors = poids.sum() - poids[r] - poids[t3] - poids[q5]
+                score = dans_accord - 0.5 * hors + bonus_deg.get(r, 0.0)
+                if score > bscore + 1e-9:
+                    meilleur, bscore = nom, score
+            choix = meilleur
+        if choix and choix != precedent:
+            res.append((a0, choix))
+        precedent = choix or precedent
+    return res
+
+
+def _plan_accords(accords_liste, beats_total):
+    """Liste (debut, duree, [hauteurs], hauteur_basse). Une entree de symbole None termine l'accord precedent."""
+    res = []
+    for k, (t0, sym) in enumerate(accords_liste):
+        if sym is None:
+            continue
+        t1 = accords_liste[k + 1][0] if k + 1 < len(accords_liste) else beats_total
+        dec = decoder_accord(sym)
+        if not dec or t1 <= t0:
+            continue
+        pc, inter, basse = dec
+        racine = 48 + pc
+        hauts = [racine + iv for iv in inter]
+        hauts = [x if x <= 64 else x - 12 for x in hauts]
+        res.append((t0, t1 - t0, hauts, 36 + basse if 36 + basse < 48 else 24 + basse))
+    return res
+
+
+def _hits_style(style, d0, dd, mb):
+    """Moments ou jouer un accord actif de d0 pendant dd temps : liste (debut, duree, mode)."""
+    hits = []
+    fin = d0 + dd
+    if style == "Tenus":
+        t = d0
+        while t < fin - 1e-6:
+            fin_mesure = (np.floor(t / mb + 1e-9) + 1) * mb
+            e = min(fin, fin_mesure if fin_mesure > t + 1e-6 else fin)
+            hits.append((t, e - t, "bloc"))
+            t = e
+    elif style == "Arpèges":
+        t, i = d0, 0
+        while t < fin - 1e-6:
+            hits.append((t, min(0.9, fin - t), ("arp", i)))
+            t += 0.5
+            i += 1
+    elif style == "Rythme guitare":
+        pos = [0, 1, 1.5, 2.5, 3] if abs(mb - 4) < 1e-6 else ([0, 1, 2] if abs(mb - 3) < 1e-6 else list(np.arange(0, mb, 1.0)))
+        b = np.floor(d0 / mb + 1e-9) * mb
+        while b < fin - 1e-6:
+            for k, p in enumerate(pos):
+                t = b + p
+                if d0 - 1e-9 <= t < fin - 1e-6:
+                    hits.append((t, 0.75, ("strum", k)))
+            b += mb
+    else:
+        t = d0
+        while t < fin - 1e-6:
+            hits.append((t, min(1.0, fin - t), "bloc"))
+            t += 1.0
+    return hits
+
+
+def _pattern_batterie(beats_total, mesure_beats):
+    ev = []
+    nm = int(np.ceil(beats_total / mesure_beats))
+    for m in range(nm):
+        d0 = m * mesure_beats
+        if abs(mesure_beats - 4) < 1e-6:
+            kick, snare = [0, 2], [1, 3]
+        elif abs(mesure_beats - 3) < 1e-6:
+            kick, snare = [0], [1, 2]
+        elif abs(mesure_beats - 2) < 1e-6:
+            kick, snare = [0], [1]
+        else:
+            kick, snare = [0], [mesure_beats / 2]
+        for x in kick:
+            ev.append((d0 + x, "kick", 0.9))
+        for x in snare:
+            ev.append((d0 + x, "snare", 0.8))
+        x = 0.0
+        while x < mesure_beats - 1e-6:
+            ev.append((d0 + x, "hat", 0.45 if x % 1 else 0.6))
+            x += 0.5
+    return [e for e in ev if e[0] < beats_total]
+
+
+def rendre(analyse, instrument, tempo=None, transposition=0, accords=True, batterie=False, reverb=True,
+           timbre=None, octave=0, style_acc="Plaqués", instr_acc=None, timbre_acc=None, octave_acc=0,
+           basse=True, source_accords="partition", grille="", repeter_grille=True, kit="Rock"):
+    """Fabrique l'audio. Retourne (signal float32 mono, couches_midi, avertissements, tempo)."""
+    avert = []
+    tempo = float(tempo or analyse["tempo"])
+    spb = 60.0 / tempo
+    events = analyse["events"]
+    if not events:
+        raise ValueError("Rien à jouer : aucune note.")
+    timbre = timbre_valide(instrument, timbre)
+    mb = analyse["mesure_beats"] or 4.0
+    fin_beats = max(e[0] + e[1] for e in events)
+    if fin_beats * spb > MAX_SECONDES:
+        limite = MAX_SECONDES / spb
+        events = [e for e in events if e[0] < limite]
+        fin_beats = limite
+        avert.append(f"Partition tronquée à {MAX_SECONDES // 60} minutes.")
+    total = int((fin_beats * spb + 2.5) * SR)
+    tampon = np.zeros(total, dtype=np.float64)
+    couches = {"melodie": [], "accords": [], "basse": [], "batterie": []}
+
+    def poser(y, debut_s):
+        a = int(max(0, debut_s) * SR)
+        if a >= total:
+            return
+        b = min(total, a + len(y))
+        tampon[a:b] += y[:b - a]
+
+    # melodie
+    for (d, du, h, v) in events:
+        hh = int(h) + int(transposition)
+        if instrument != "Batterie":
+            hh = max(0, min(127, _replier(hh, instrument) + 12 * int(octave)))
+        du_s = max(0.06, du * spb * (0.97 if instrument in ("Piano", "Guitare") else 1.0))
+        poser(_synth_note(instrument, hh, du_s, v, timbre), d * spb)
+        couches["melodie"].append((d, du, hh, v))
+
+    # accords : grille de l'utilisateur, accords de la partition, ou proposition automatique
+    liste = []
+    if accords and instrument != "Batterie":
+        if source_accords == "grille":
+            liste, invalides = grille_vers_accords(grille, mb, fin_beats, repeter_grille)
+            if invalides:
+                avert.append("Accords non reconnus dans la grille (ignorés) : " + ", ".join(invalides[:6]))
+            if not liste:
+                avert.append("La grille d'accords est vide ou illisible : pas d'accompagnement.")
+        elif source_accords == "auto":
+            liste = harmoniser_auto(analyse, fin_beats)
+            if not liste:
+                avert.append("Accords automatiques impossibles (tonalité non reconnue) : indiquez une grille d'accords.")
+        else:
+            liste = list(analyse["accords"])
+    plan = _plan_accords(liste, fin_beats)
+    ia = instr_acc if instr_acc in INSTR_ACCORDS else ("Guitare" if instrument == "Guitare" else "Piano")
+    ta = timbre if ia == instrument else timbre_valide(ia, timbre_acc)
+    for (d0, dd, hauts, basse_h) in plan:
+        hauts = [x + 12 * int(octave_acc) for x in hauts]
+        suite = hauts + [hauts[0] + 12]
+        cycle = suite + suite[-2:0:-1]
+        for (t, du_b, mode) in _hits_style(style_acc, d0, dd, mb):
+            du_s = max(0.1, du_b * spb)
+            if isinstance(mode, tuple) and mode[0] == "arp":
+                hh = cycle[mode[1] % len(cycle)]
+                poser(_synth_note(ia, hh, du_s, 0.34, ta), t * spb)
+                couches["accords"].append((t, du_b, hh, 0.38))
+                continue
+            montant = not (isinstance(mode, tuple) and mode[0] == "strum" and mode[1] % 2 == 1)
+            vel = 0.22 if (isinstance(mode, tuple) and mode[1] % 2 == 1) else 0.3
+            ordre = hauts if montant else hauts[::-1]
+            for k, hh in enumerate(ordre):
+                dec = k * (0.012 if ia == "Guitare" or isinstance(mode, tuple) else 0.0)
+                poser(_synth_note(ia, hh, du_s, vel, ta), t * spb + dec)
+                couches["accords"].append((t, du_b, hh, vel + 0.05))
+        if basse and instrument != "Basse":
+            tt = d0
+            while tt < d0 + dd - 1e-6:
+                dans_mesure = tt - np.floor(tt / mb + 1e-9) * mb
+                if dans_mesure < 1e-6 or (abs(mb - 4) < 1e-6 and abs(dans_mesure - 2) < 1e-6):
+                    lb = min(1.8, d0 + dd - tt)
+                    poser(synth_basse(basse_h, lb * spb, 0.55, "Doigts"), tt * spb)
+                    couches["basse"].append((tt, lb, basse_h, 0.6))
+                tt += 1.0
+
+    # batterie d'accompagnement
+    if batterie and instrument != "Batterie":
+        for (d, sorte, v) in _pattern_batterie(fin_beats, mb):
+            poser(synth_batterie(sorte, v * 0.7, kit), d * spb)
+            h = {"kick": 36, "snare": 38, "hat": 42}[sorte]
+            couches["batterie"].append((d, 0.25, h, v))
+
+    y = tampon
+    if reverb:
+        ir_n = int(0.5 * SR)
+        ir = _RNG.standard_normal(ir_n) * np.exp(-np.arange(ir_n) / SR * 9)
+        ir /= np.sqrt(np.sum(ir ** 2)) + 1e-9
+        from scipy.signal import oaconvolve
+        humide = oaconvolve(y, ir)[:len(y)]
+        y = 0.88 * y + 0.12 * humide * (np.std(y) / (np.std(humide) + 1e-9))
+    pic = np.max(np.abs(y)) + 1e-9
+    y = (y / pic * 0.9).astype(np.float32)
+    midi = []
+    if instrument == "Batterie":
+        midi.append({"events": [(d, du, {"kick": 36, "snare": 38, "hat": 42, "hat_open": 46}[sorte_percussion(h)], v)
+                                for (d, du, h, v) in couches["melodie"]], "canal": 9, "programme": 0})
+    else:
+        midi.append({"events": couches["melodie"], "canal": 0, "programme": _programme(instrument, timbre)})
+    if couches["accords"]:
+        midi.append({"events": couches["accords"], "canal": 1, "programme": _programme(ia, ta)})
+    if couches["basse"]:
+        midi.append({"events": couches["basse"], "canal": 2, "programme": 33})
+    if couches["batterie"]:
+        midi.append({"events": couches["batterie"], "canal": 9, "programme": 0})
+    return y, midi, avert, tempo
+
+
+def vers_wav(y):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes((np.clip(y, -1, 1) * 32767).astype("<i2").tobytes())
+    return buf.getvalue()
+
+
+def vers_mp3(wav_octets):
+    """MP3 via ffmpeg si disponible, sinon None."""
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            a = os.path.join(d, "a.wav")
+            b = os.path.join(d, "a.mp3")
+            with open(a, "wb") as f:
+                f.write(wav_octets)
+            r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", a, "-b:a", "128k", b],
+                               capture_output=True, timeout=120)
+            if r.returncode != 0 or not os.path.exists(b):
+                return None
+            with open(b, "rb") as f:
+                return f.read()
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------ voix
+
+def decoder_voix(octets):
+    """Decode un enregistrement (wav/webm/ogg/mp4...) en signal mono float32 a SR Hz via ffmpeg."""
+    with tempfile.TemporaryDirectory() as d:
+        a = os.path.join(d, "voix.bin")
+        with open(a, "wb") as f:
+            f.write(octets)
+        r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", a, "-f", "f32le", "-ac", "1",
+                            "-ar", str(SR), "-"], capture_output=True, timeout=120)
+    if r.returncode != 0 or not r.stdout:
+        raise ValueError("Enregistrement illisible (ffmpeg n'a pas pu le décoder).")
+    return np.frombuffer(r.stdout, dtype="<f4").astype(np.float32)
+
+
+def wav_vers_signal(wav_octets):
+    with wave.open(io.BytesIO(wav_octets), "rb") as w:
+        brut = w.readframes(w.getnframes())
+    return np.frombuffer(brut, dtype="<i2").astype(np.float32) / 32767.0
+
+
+def melanger(fond, voix, decalage_ms=0, vol_voix=1.0, vol_fond=0.8):
+    """Superpose la voix au fond. decalage_ms > 0 retarde la voix, < 0 l'avance."""
+    dec = int(SR * decalage_ms / 1000.0)
+    if dec > 0:
+        voix = np.concatenate([np.zeros(dec, dtype=np.float32), voix])
+    elif dec < 0:
+        voix = voix[min(-dec, len(voix)):]
+    n = max(len(fond), len(voix))
+    out = np.zeros(n, dtype=np.float32)
+    out[:len(fond)] += fond * vol_fond
+    out[:len(voix)] += voix * vol_voix
+    pic = float(np.max(np.abs(out))) + 1e-9
+    if pic > 0.95:
+        out = out / pic * 0.95
+    return out
+
+
+# ------------------------------------------------- karaoke (navigateur)
+
+KARAOKE_HTML = r"""<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:6px;color:#222;background:transparent}
+@media (prefers-color-scheme: dark){body{color:#eee} button{background:#333;color:#eee;border-color:#666} select{background:#333;color:#eee}}
+button{font-size:16px;padding:12px 14px;margin:4px 6px 4px 0;border-radius:10px;border:1px solid #999;background:#f4f4f4;color:#222}
+button:disabled{opacity:.45}
+#chanter{background:#e53935;color:#fff;border-color:#e53935}
+#etat{margin:8px 0;font-size:17px;min-height:26px}
+.rg{display:flex;align-items:center;gap:8px;margin:6px 0;font-size:14px}
+.rg input[type=range]{flex:1}
+h4{margin:14px 0 4px 0;font-size:15px}
+.cases label{display:inline-block;margin:3px 12px 3px 0;font-size:15px;white-space:nowrap}
+audio{width:100%;margin-top:8px}
+a#dl{display:inline-block;margin-top:8px;padding:10px 14px;border-radius:10px;background:#1e88e5;color:#fff;text-decoration:none}
+#resultat{display:none;margin-top:10px}
+.petit{font-size:13px;opacity:.75}
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/lamejs/1.2.1/lame.min.js" onerror="window.__nolame=1"></script>
+</head><body>
+<div>
+<button id="chanter">🎤 Chanter</button>
+<button id="arreter" disabled>⏹ Arrêter</button>
+<button id="reprendre" disabled>↺ Reprendre</button>
+</div>
+<div class="cases"><label><input type="checkbox" id="compte" checked> Décompte 3‑2‑1 (4 secondes) avant de chanter</label></div>
+<div id="etat">Mettez des écouteurs, puis appuyez sur Chanter : décompte, puis la musique et le micro démarrent ensemble.</div>
+<div id="resultat">
+<b>Résultat : voix + musique</b>
+<audio id="res" controls></audio>
+
+<h4>Calage</h4>
+<div id="info" class="petit"></div>
+<div style="font-size:18px;margin:6px 0"><b>Décalage voix : <span id="vdec">0</span> ms</b></div>
+<div>
+<button class="aj" data-d="-20">−20</button><button class="aj" data-d="-5">−5</button><button class="aj" data-d="5">+5</button><button class="aj" data-d="20">+20</button><button id="auto">Auto</button>
+</div>
+<div class="rg"><input id="dec" type="range" min="-500" max="300" step="5" value="0"></div>
+<div class="petit">Voix en retard sur la musique : valeur plus négative (−). Voix en avance : plus positive (+).</div>
+
+<h4>Volumes</h4>
+<div class="cases"><label><input type="checkbox" id="niv" checked class="fx"> Équilibrage automatique voix / musique</label></div>
+<div class="rg"><span style="min-width:110px">Volume voix</span><input id="vv" type="range" min="0.2" max="3" step="0.1" value="1" class="fx"></div>
+<div class="rg"><span style="min-width:110px">Volume musique</span><input id="vf" type="range" min="0.2" max="1.5" step="0.1" value="1" class="fx"></div>
+
+<h4>Autotune</h4>
+<div class="rg"><span style="min-width:110px">Mode</span><select id="at_mode" class="at" style="font-size:16px;padding:8px;flex:1">
+<option value="none">Aucun</option><option value="robot">Robot (effet marqué)</option><option value="naturel">Naturel (discret)</option></select></div>
+<div class="rg"><span style="min-width:110px">Notes visées</span><select id="at_gamme" class="at" style="font-size:16px;padding:8px;flex:1">
+<option value="gamme">Gamme de la partition</option><option value="chrom">Toutes les notes (demi-tons)</option></select></div>
+<div class="rg"><span style="min-width:110px">Niveau : <b id="at_force_v">100</b>%</span><input id="at_force" class="at" type="range" min="0" max="1" step="0.05" value="1"></div>
+<div class="rg"><span style="min-width:110px">Vitesse : <b id="at_tau_v">instantanée</b></span><input id="at_tau" class="at" type="range" min="0" max="0.4" step="0.02" value="0"></div>
+<div class="petit">Niveau : 0 % = voix d'origine, 100 % = notes parfaitement justes. Vitesse : instantanée = effet « robot », plus lent = correction plus naturelle.</div>
+
+<h4>Voix → instrument</h4>
+<div class="petit">Chantez la mélodie : vos notes sont reconnues et rejouées par un instrument (piano, guitare, violon…).</div>
+<div class="rg"><span style="min-width:110px">Mode</span><select id="vi_mode" class="fx" style="font-size:16px;padding:8px;flex:1">
+<option value="none">Aucun</option><option value="remplacer">Remplacer ma voix par l'instrument</option><option value="doubler">Ma voix + l'instrument</option></select></div>
+<div class="rg"><span style="min-width:110px">Instrument</span><select id="vi_inst" class="fx" style="font-size:16px;padding:8px;flex:1">
+<option value="piano">Piano</option><option value="guitare">Guitare</option><option value="violon">Violon</option><option value="orgue">Orgue</option><option value="basse">Basse</option></select></div>
+<div class="rg"><span style="min-width:110px">Notes jouées</span><select id="vi_gamme" class="fx" style="font-size:16px;padding:8px;flex:1">
+<option value="gamme">Calées sur la gamme de la partition</option><option value="chrom">Toutes les notes (demi-tons)</option></select></div>
+<div class="rg"><span style="min-width:110px">Octave</span><select id="vi_oct" class="fx" style="font-size:16px;padding:8px;flex:1">
+<option value="-1">Plus grave (−1)</option><option value="0" selected>Normale</option><option value="1">Plus aigu (+1)</option></select></div>
+<div class="rg"><span style="min-width:110px">Volume instrument</span><input id="vi_vol" class="fx" type="range" min="0.2" max="2" step="0.1" value="1"></div>
+
+<h4>Effets (combinables)</h4>
+<div class="cases">
+<label><input type="checkbox" class="fx" id="ef_comp"> Compression</label>
+<label><input type="checkbox" class="fx" id="ef_clair"> Voix claire</label>
+<label><input type="checkbox" class="fx" id="ef_chaude"> Voix chaude</label>
+<label><input type="checkbox" class="fx" id="ef_radio"> Radio / téléphone</label>
+<label><input type="checkbox" class="fx" id="ef_satur"> Saturation</label>
+<label><input type="checkbox" class="fx" id="ef_doub"> Doublage (voix épaissie)</label>
+<label><input type="checkbox" class="fx" id="ef_echo"> Écho</label>
+</div>
+<div class="rg"><span style="min-width:110px">Réverbération</span><select id="rev" class="fx" style="font-size:16px;padding:8px;flex:1">
+<option value="none">Aucune</option><option value="salle">Salle</option><option value="eglise">Église</option></select></div>
+<div class="rg"><span style="min-width:110px">Intensité effets</span><input id="dose" class="fx" type="range" min="0" max="1" step="0.05" value="0.6"></div>
+
+<button id="dlmp3">Télécharger (MP3)</button>
+<a id="dl" download="voix-et-musique.wav">Télécharger (WAV)</a>
+</div>
+<script>
+const B64="__B64__", MIME="__MIME__", BPM=__BPM__, PCS=__PCS__;
+const $=id=>document.getElementById(id);
+const backing=new Audio("data:"+MIME+";base64,"+B64);
+let stream=null, rec=null, app="idle", gen=0, voiceBuf=null, backBuf=null, lastUrl=null, timer=null, t0=0, actx=null;
+let lastData=null, lastSr=44100, profil="inconnu", autoMs=0, typeAppareil="", appliqueAuto=false;
+let tunedBuf=null, cleTuned="", voixCourante=null; const rmsCache=new Map();
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function etat(t){$("etat").textContent=t}
+function boutons(){ $("chanter").disabled=app!=="idle"; $("arreter").disabled=!(app==="rec"||app==="compte"); $("reprendre").disabled=!(app!=="idle"||voiceBuf); }
+function b64buf(b){const bin=atob(b);const u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return u.buffer}
+function clampDec(v){ return Math.max(-500,Math.min(300,Math.round(v/5)*5)); }
+
+/* ---------- micro et estimation du decalage ---------- */
+async function micro(){
+  if(stream && stream.getTracks().every(t=>t.readyState==="live")) return stream;
+  stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:false,autoGainControl:false}});
+  try{ estimer(); }catch(_){}
+  return stream;
+}
+function estimer(){
+  let ent=0, sor=0, label="";
+  try{ const t=stream.getAudioTracks()[0]; label=t.label||""; const st=t.getSettings?t.getSettings():{}; if(st.latency) ent=st.latency*1000; }catch(_){}
+  try{ const c=ctxAudio(); sor=((c.outputLatency||0)+(c.baseLatency||0))*1000; }catch(_){}
+  const L=label.toLowerCase(); let heur=290; typeAppareil="micro du téléphone";
+  if(/bluetooth|airpods|buds|\bbt\b|jabra|bose|jbl|sony|galaxy|oppo|huawei|xiaomi.*buds/.test(L)){ typeAppareil="écouteurs Bluetooth"; heur=400; }
+  else if(/usb|wired|headset|headphone|casque|jack|filaire/.test(L)){ typeAppareil="casque ou écouteurs filaires"; heur=250; }
+  const est=Math.max(sor+ent,heur)+30;
+  autoMs=clampDec(-est); profil=label||typeAppareil;
+  if(!appliqueAuto){
+    appliqueAuto=true; let mem=null; try{ mem=localStorage.getItem("mira_dec::"+profil); }catch(_){}
+    if(mem!==null && !isNaN(parseInt(mem))){ $("dec").value=clampDec(parseInt(mem)); $("info").textContent="Réglage mémorisé pour : "+typeAppareil+"."; }
+    else { $("dec").value=autoMs; $("info").textContent="Réglage automatique pour : "+typeAppareil+" (estimation, à ajuster finement)."; }
+    $("vdec").textContent=$("dec").value;
+  }
+}
+function sauver(){ try{ localStorage.setItem("mira_dec::"+profil,$("dec").value); }catch(_){} }
+function ajuster(d){ $("dec").value=clampDec(parseInt($("dec").value)+d); $("vdec").textContent=$("dec").value; sauver(); melanger(); }
+
+/* ---------- decompte ---------- */
+function ctxAudio(){ const AC=window.AudioContext||window.webkitAudioContext; if(!actx) actx=new AC(); if(actx.state==="suspended") actx.resume(); return actx; }
+function bip(f,d){ const ac=ctxAudio(), o=ac.createOscillator(), g=ac.createGain(); o.type="sine"; o.frequency.value=f;
+  const t=ac.currentTime; g.gain.setValueAtTime(0.5,t); g.gain.exponentialRampToValueAtTime(0.001,t+d); o.connect(g); g.connect(ac.destination); o.start(t); o.stop(t+d+0.02); }
+async function decompte(myGen){
+  ctxAudio();
+  for(const n of [3,2,1,0]){ if(myGen!==gen) return false; etat(n>0? "⏳ "+n+" …" : "🎤 Chantez !"); bip(n>0?880:1320,n>0?0.15:0.3); await sleep(1000); }
+  return myGen===gen;
+}
+
+/* ---------- enregistrement ---------- */
+async function demarrer(){
+  if(app!=="idle") return;
+  const myGen=++gen; app="compte"; boutons();
+  try{ await micro(); }catch(e){ app="idle"; boutons(); etat("Micro indisponible ou refusé : "+(e.message||e)); return; }
+  if(myGen!==gen) return;
+  if($("compte").checked){ if(!(await decompte(myGen))) return; }
+  const morceaux=[]; const r=new MediaRecorder(stream); rec=r; r.annule=false;
+  r.ondataavailable=e=>{ if(e.data&&e.data.size) morceaux.push(e.data); };
+  r.onstop=async()=>{ if(r.annule||r!==rec) return; app="idle"; clearInterval(timer); boutons();
+    await traiter(new Blob(morceaux,{type:r.mimeType||"audio/webm"})); };
+  backing.pause(); backing.currentTime=0;
+  r.start();
+  try{ await backing.play(); }
+  catch(e){ r.annule=true; try{r.stop()}catch(_){} app="idle"; boutons(); etat("Le navigateur a bloqué la musique. Appuyez encore une fois sur Chanter."); return; }
+  app="rec"; t0=Date.now(); boutons();
+  timer=setInterval(()=>etat("🔴 Enregistrement… "+((Date.now()-t0)/1000).toFixed(0)+" s"+(backing.ended?" (musique finie, continuez ou appuyez sur Arrêter)":" (musique en cours)")),250);
+  etat("🔴 Enregistrement… chantez !");
+}
+function arreter(){
+  if(app==="compte"){ gen++; app="idle"; boutons(); etat("Décompte annulé."); return; }
+  if(app!=="rec") return; backing.pause(); etat("Traitement…"); rec.stop();
+}
+function reprendre(){
+  gen++;
+  if(app==="rec"){ rec.annule=true; try{rec.stop()}catch(_){} clearInterval(timer); }
+  backing.pause(); app="idle"; voiceBuf=null; tunedBuf=null; cleTuned=""; $("resultat").style.display="none"; boutons();
+  etat("On reprend depuis le début…"); setTimeout(demarrer,200);
+}
+async function traiter(blob){
+  try{
+    const c=new (window.AudioContext||window.webkitAudioContext)();
+    voiceBuf=await c.decodeAudioData(await blob.arrayBuffer());
+    if(!backBuf) backBuf=await c.decodeAudioData(b64buf(B64));
+    c.close(); tunedBuf=null; cleTuned="";
+    await melanger(); boutons();
+    etat("Terminé. Écoutez le résultat, réglez le calage, l'autotune et les effets, ou appuyez sur Reprendre.");
+  }catch(e){ etat("Impossible de traiter l'enregistrement : "+(e.message||e)); }
+}
+
+/* ---------- autotune ---------- */
+function mono(buf){ const n=buf.length,ch=buf.numberOfChannels,o=new Float32Array(n); for(let c=0;c<ch;c++){const d=buf.getChannelData(c); for(let i=0;i<n;i++)o[i]+=d[i]/ch;} return o; }
+function f0Piste(x,sr){
+  const D=Math.max(1,Math.round(sr/16000)), sr2=sr/D, n2=Math.floor(x.length/D);
+  const y=new Float32Array(n2); for(let i=0;i<n2;i++){let s=0;for(let k=0;k<D;k++)s+=x[i*D+k]; y[i]=s/D;}
+  const hop=Math.max(1,Math.round(sr2*0.01)), W=Math.round(sr2*0.032), tauMin=Math.floor(sr2/800), tauMax=Math.floor(sr2/70);
+  const nf=Math.max(0,Math.floor((n2-W-tauMax)/hop)); const f0=new Float32Array(nf); const d=new Float32Array(tauMax+2);
+  for(let f=0;f<nf;f++){ const o=f*hop; let e=0; for(let i=0;i<W;i++) e+=y[o+i]*y[o+i];
+    if(e/W<2e-6){ f0[f]=0; continue; }
+    for(let tau=1;tau<=tauMax;tau++){ let s=0; for(let i=0;i<W;i++){const q=y[o+i]-y[o+i+tau]; s+=q*q;} d[tau]=s; }
+    let run=0; d[0]=1; for(let tau=1;tau<=tauMax;tau++){ run+=d[tau]; d[tau]=d[tau]*tau/(run||1); }
+    let tau=-1; for(let t=tauMin;t<=tauMax;t++){ if(d[t]<0.15){ while(t+1<=tauMax&&d[t+1]<d[t])t++; tau=t; break; } }
+    if(tau<0){ f0[f]=0; continue; }
+    let tf=tau; if(tau>1&&tau<tauMax){ const a=d[tau-1],b=d[tau],c=d[tau+1],den=a-2*b+c; if(Math.abs(den)>1e-9) tf=tau+0.5*(a-c)/den; }
+    f0[f]=sr2/tf; }
+  return {f0, t0:(W/2)*D/sr, hop:hop*D/sr};
+}
+function cibleMidi(m,pcs){ const base=Math.round(m); let best=base,bd=1e9;
+  for(let k=base-7;k<=base+7;k++){ if(pcs[((k%12)+12)%12]){ const dd=Math.abs(k-m); if(dd<bd){bd=dd;best=k;} } } return best; }
+function psola(x,sr,f0,t0,hopS,sh){
+  const n=x.length, nf=f0.length;
+  const idx=s=>Math.min(nf-1,Math.max(0,Math.round((s/sr-t0)/hopS)));
+  const per=s=>{ const f=f0[idx(s)]; return f>0? sr/f : 0; };
+  const mk=[]; let p=-1;
+  for(let pos=0;pos<n;){
+    const T=per(pos);
+    if(T<=0){ p=-1; pos+=Math.floor(sr*0.005); continue; }
+    let a,z;
+    if(p<0){ a=pos; z=Math.min(n-1,pos+Math.floor(T)); } else { a=Math.floor(p+0.8*T); z=Math.min(n-1,Math.floor(p+1.2*T)); if(a>=n) break; }
+    let b=a,bv=-1e9; for(let i=a;i<=z;i++){ if(x[i]>bv){bv=x[i];b=i;} }
+    if(p>=0 && b<=p) b=Math.min(n-1,p+Math.floor(T));
+    p=b; mk.push(p); pos=p+1;
+  }
+  if(mk.length<3) return x.slice();
+  const out=new Float32Array(n), ws=new Float32Array(n);
+  let k=0, ts=mk[0];
+  while(ts<n){
+    const T0=per(ts);
+    if(T0<=0){ ts+=Math.floor(sr*0.005); continue; }
+    while(k+1<mk.length && Math.abs(mk[k+1]-ts)<=Math.abs(mk[k]-ts)) k++;
+    if(Math.abs(mk[k]-ts)>T0*1.5){ ts+=Math.max(1,Math.floor(T0)); continue; }
+    const Tk=Math.max(sr/800, Math.min(sr/70, (k>0? mk[k]-mk[k-1] : (k+1<mk.length? mk[k+1]-mk[k] : T0))));
+    const L=Math.max(2,Math.floor(Tk)), r=Math.pow(2,sh[idx(ts)]/12);
+    for(let i=-L;i<=L;i++){ const si=mk[k]+i, di=ts+i; if(si<0||si>=n||di<0||di>=n) continue; const w=0.5*(1+Math.cos(Math.PI*i/L)); out[di]+=x[si]*w; ws[di]+=w; }
+    ts+=Math.max(1,Math.round(Tk/r));
+  }
+  const res=new Float32Array(n);
+  for(let i=0;i<n;i++){ const m=Math.min(1,ws[i]); res[i]= m>0 ? m*(out[i]/ws[i]) + (1-m)*x[i] : x[i]; }
+  return res;
+}
+function autotune(x,sr,pcs,opt){
+  const P=f0Piste(x,sr), f0=P.f0, nf=f0.length; if(nf<5) return x.slice();
+  const hopS=P.hop, m=new Float32Array(nf);
+  for(let f=0;f<nf;f++) m[f]=f0[f]>0? 69+12*Math.log2(f0[f]/440) : 0;
+  const med=new Float32Array(nf);
+  for(let f=0;f<nf;f++){ if(m[f]<=0){ med[f]=0; continue; } const v=[]; for(let j=-2;j<=2;j++){ const q=m[Math.min(nf-1,Math.max(0,f+j))]; if(q>0) v.push(q); } v.sort((a,b)=>a-b); med[f]=v[Math.floor(v.length/2)]; }
+  const sh=new Float32Array(nf); const a=opt.tau>0? 1-Math.exp(-hopS/opt.tau) : 1; let prev=0, tgtPrev=null;
+  for(let f=0;f<nf;f++){
+    if(med[f]>0){ let tgt=cibleMidi(med[f],pcs);
+      if(tgtPrev!==null && Math.abs(med[f]-tgtPrev)<0.65 && pcs[((tgtPrev%12)+12)%12]) tgt=tgtPrev;
+      tgtPrev=tgt; const want=(tgt-med[f])*opt.force; prev=prev+(want-prev)*a; sh[f]=prev;
+    } else { sh[f]=0; prev=0; tgtPrev=null; } }
+  return psola(x,sr,f0,P.t0,hopS,sh);
+}
+async function preparerVoix(){
+  const mode=$("at_mode").value;
+  if(mode==="none"||!voiceBuf){ voixCourante=voiceBuf; return; }
+  const cle=mode+"|"+$("at_gamme").value+"|"+$("at_force").value+"|"+$("at_tau").value+"|"+voiceBuf.length;
+  if(cle===cleTuned && tunedBuf){ voixCourante=tunedBuf; return; }
+  etat("Autotune en cours…"); await sleep(30);
+  const pcs=$("at_gamme").value==="chrom"? new Array(12).fill(1) : PCS;
+  const y=autotune(mono(voiceBuf),voiceBuf.sampleRate,pcs, {force:parseFloat($("at_force").value),tau:parseFloat($("at_tau").value)});
+  const ab=new AudioBuffer({length:y.length,sampleRate:voiceBuf.sampleRate,numberOfChannels:1}); ab.copyToChannel(y,0);
+  tunedBuf=ab; cleTuned=cle; voixCourante=ab; etat("Autotune appliqué.");
+}
+
+/* ---------- voix -> instrument ---------- */
+let notesCache=null, notesCle="";
+function voixVersNotes(x,sr,pcs){
+  const P=f0Piste(x,sr), f0=P.f0, nf=f0.length, hop=P.hop; if(nf<5) return [];
+  const m=new Float32Array(nf); for(let f=0;f<nf;f++) m[f]=f0[f]>0? 69+12*Math.log2(f0[f]/440) : 0;
+  const med=new Float32Array(nf);
+  for(let f=0;f<nf;f++){ if(m[f]<=0){ med[f]=0; continue; } const v=[]; for(let j=-2;j<=2;j++){ const q=m[Math.min(nf-1,Math.max(0,f+j))]; if(q>0) v.push(q); } v.sort((a,b)=>a-b); med[f]=v[Math.floor(v.length/2)]; }
+  const segs=[]; let cur=null, cand=null, candN=0, trou=0, lastV=-1;
+  const fermer=(fin)=>{ if(cur){ cur.end=fin; segs.push(cur); cur=null; } };
+  for(let f=0;f<nf;f++){
+    const v=med[f];
+    if(v<=0){ trou++; if(cur && trou>=3) fermer(lastV); cand=null; candN=0; continue; }
+    trou=0; lastV=f; const nn=cibleMidi(v,pcs);
+    if(!cur){ cur={n:nn,start:f,end:f}; }
+    else if(nn===cur.n){ cur.end=f; cand=null; candN=0; }
+    else { if(cand===nn) candN++; else { cand=nn; candN=1; }
+      if(candN>=3){ fermer(f-3); cur={n:nn,start:f-2,end:f}; cand=null; candN=0; } else cur.end=f; }
+  }
+  fermer(lastV);
+  const notes=[]; let rmax=1e-6; const rms=[];
+  for(const s of segs){ const a=Math.max(0,Math.floor((P.t0+s.start*hop)*sr)), b=Math.min(x.length,Math.floor((P.t0+(s.end+1)*hop)*sr)); let e=0; for(let i=a;i<b;i++) e+=x[i]*x[i]; const r=Math.sqrt(e/Math.max(1,b-a)); rms.push(r); if(r>rmax) rmax=r; }
+  segs.forEach((s,i)=>{ const dur=(s.end-s.start+1)*hop; if(dur>=0.07) notes.push({t:P.t0+s.start*hop-hop/2, dur:dur+hop/2, midi:s.n, vel:0.55+0.45*Math.min(1,rms[i]/rmax)}); });
+  return notes;
+}
+async function preparerNotes(){
+  const cle=$("vi_gamme").value+"|"+voiceBuf.length;
+  if(notesCache && cle===notesCle) return notesCache;
+  etat("Reconnaissance des notes chantées…"); await sleep(30);
+  const pcs=$("vi_gamme").value==="chrom"? new Array(12).fill(1) : PCS;
+  notesCache=voixVersNotes(mono(voiceBuf),voiceBuf.sampleRate,pcs); notesCle=cle; window.__notes=notesCache;
+  etat(notesCache.length? "Notes reconnues : "+notesCache.length+"." : "Aucune note reconnue dans l'enregistrement (voix trop faible ou trop bruitée).");
+  return notesCache;
+}
+const HARM={piano:[1,.55,.35,.22,.14,.09,.06], guitare:[1,.7,.45,.3,.2,.12,.08,.05], violon:[1,.6,.45,.35,.28,.22,.18,.14,.1], orgue:[1,.8,.6,.5,0,.3,0,.25], basse:[1,.5,.25,.12]};
+function jouerNote(oc,dest,inst,midi,t,dur,vel){
+  const f=440*Math.pow(2,(midi-69)/12); if(f<20||f>8000) return;
+  const h=HARM[inst]||HARM.piano, real=new Float32Array(h.length+1), imag=new Float32Array(h.length+1); for(let i=0;i<h.length;i++) imag[i+1]=h[i];
+  const o=oc.createOscillator(); o.setPeriodicWave(oc.createPeriodicWave(real,imag)); o.frequency.value=f;
+  const g=oc.createGain(), pic=vel*0.3; const att=inst==="violon"?0.06:inst==="orgue"?0.012:0.005; const dec={piano:0.6,guitare:0.28,basse:0.5}[inst];
+  g.gain.setValueAtTime(0,t); g.gain.linearRampToValueAtTime(pic,t+att);
+  if(dec){ g.gain.setTargetAtTime(0,t+att,dec); }
+  g.gain.setTargetAtTime(0,t+Math.max(dur,att+0.02),inst==="violon"||inst==="orgue"?0.07:0.1);
+  if(inst==="violon"){ const l=oc.createOscillator(), lg=oc.createGain(); l.frequency.value=5.5; lg.gain.value=9; l.connect(lg); lg.connect(o.detune); l.start(t); l.stop(t+dur+1); }
+  o.connect(g); g.connect(dest); o.start(t); o.stop(t+dur+1.2);
+}
+
+/* ---------- effets ---------- */
+function filtre(oc,type,f,gain){ const b=oc.createBiquadFilter(); b.type=type; b.frequency.value=f; b.gain.value=gain; return b; }
+function reverbIR(oc,sec,sr){ const n=Math.floor(sec*sr), ir=oc.createBuffer(1,n,sr), x=ir.getChannelData(0); for(let i=0;i<n;i++) x[i]=(Math.random()*2-1)*Math.pow(1-i/n,3.2); return ir; }
+function effets(){ return {clair:$("ef_clair").checked, chaude:$("ef_chaude").checked, radio:$("ef_radio").checked, satur:$("ef_satur").checked,
+  comp:$("ef_comp").checked, doub:$("ef_doub").checked, echo:$("ef_echo").checked, rev:$("rev").value}; }
+function chaine(oc,src,E,dose,sr){
+  let n=src;
+  if(dose<=0) return n;
+  if(E.clair){ const a=filtre(oc,"highshelf",3500,7*dose), b=filtre(oc,"lowshelf",160,-3*dose); n.connect(b); b.connect(a); n=a; }
+  if(E.chaude){ const a=filtre(oc,"lowshelf",250,6*dose), b=filtre(oc,"highshelf",6000,-5*dose); n.connect(a); a.connect(b); n=b; }
+  if(E.radio){ const h=filtre(oc,"highpass",400+300*dose,0), l=filtre(oc,"lowpass",3400-600*dose,0); n.connect(h); h.connect(l); n=l; }
+  if(E.satur){ const w=oc.createWaveShaper(), k=1+8*dose, c=new Float32Array(1024); for(let i=0;i<1024;i++){ const x=i/512-1; c[i]=Math.tanh(k*x)/Math.tanh(k); } w.curve=c; w.oversample="2x"; n.connect(w); n=w; }
+  if(E.comp){ const c=oc.createDynamicsCompressor(); c.threshold.value=-18-20*dose; c.ratio.value=2+4*dose; c.attack.value=0.005; c.release.value=0.2; const g=oc.createGain(); g.gain.value=1+dose; n.connect(c); c.connect(g); n=g; }
+  if(E.doub){ const out=oc.createGain(), dl=oc.createDelay(0.1); dl.delayTime.value=0.025; const lfo=oc.createOscillator(), lg=oc.createGain(); lfo.frequency.value=0.8; lg.gain.value=0.004; lfo.connect(lg); lg.connect(dl.delayTime); lfo.start();
+    const wet=oc.createGain(); wet.gain.value=0.35+0.4*dose; n.connect(out); n.connect(dl); dl.connect(wet); wet.connect(out); n=out; }
+  if(E.echo){ const out=oc.createGain(), dl=oc.createDelay(1.0), fb=oc.createGain(), wet=oc.createGain(); dl.delayTime.value=0.33; fb.gain.value=0.25+0.3*dose; wet.gain.value=0.35+0.5*dose;
+    dl.connect(fb); fb.connect(dl); n.connect(out); n.connect(dl); dl.connect(wet); wet.connect(out); n=out; }
+  if(E.rev!=="none"){ const out=oc.createGain(), conv=oc.createConvolver(), dry=oc.createGain(), wet=oc.createGain(); conv.buffer=reverbIR(oc,E.rev==="eglise"?3.2:1.1,sr);
+    dry.gain.value=1-0.3*dose; wet.gain.value=dose*(E.rev==="eglise"?1.2:0.9); n.connect(dry); dry.connect(out); n.connect(conv); conv.connect(wet); wet.connect(out); n=out; }
+  return n;
+}
+function rmsActif(buf){
+  if(rmsCache.has(buf)) return rmsCache.get(buf);
+  const d=buf.getChannelData(0), F=2048, r=[]; let mx=1e-6;
+  for(let i=0;i+F<=d.length;i+=F){ let s=0; for(let j=0;j<F;j++) s+=d[i+j]*d[i+j]; const v=Math.sqrt(s/F); r.push(v); if(v>mx) mx=v; }
+  let s2=0,c=0; for(const v of r){ if(v>=0.2*mx){ s2+=v*v; c++; } }
+  const res=Math.sqrt(s2/Math.max(1,c))||1e-4; rmsCache.set(buf,res); return res;
+}
+
+/* ---------- melange ---------- */
+function wav16(d,sr){
+  const n=d.length, buf=new ArrayBuffer(44+n*2), v=new DataView(buf);
+  const w=(o,t)=>{for(let i=0;i<t.length;i++)v.setUint8(o+i,t.charCodeAt(i))};
+  w(0,"RIFF"); v.setUint32(4,36+n*2,true); w(8,"WAVEfmt "); v.setUint32(16,16,true); v.setUint16(20,1,true);
+  v.setUint16(22,1,true); v.setUint32(24,sr,true); v.setUint32(28,sr*2,true); v.setUint16(32,2,true); v.setUint16(34,16,true);
+  w(36,"data"); v.setUint32(40,n*2,true);
+  for(let i=0;i<n;i++){const x=Math.max(-1,Math.min(1,d[i])); v.setInt16(44+i*2,x<0?x*0x8000:x*0x7FFF,true);}
+  return new Blob([buf],{type:"audio/wav"});
+}
+let mixBusy=false, mixRedo=false;
+async function melanger(){
+  if(!voiceBuf||!backBuf) return;
+  if(mixBusy){ mixRedo=true; return; }
+  mixBusy=true;
+  try{ do{ mixRedo=false; await preparerVoix(); await rendu(); } while(mixRedo); }
+  catch(e){ etat("Erreur de mélange : "+(e.message||e)); }
+  mixBusy=false;
+}
+async function rendu(){
+  const voix=voixCourante||voiceBuf;
+  const off=parseInt($("dec").value)/1000, E=effets(), dose=parseFloat($("dose").value);
+  let vv=parseFloat($("vv").value), vf=parseFloat($("vf").value);
+  if($("niv").checked){ vv*=Math.max(0.4,Math.min(15,0.12/rmsActif(voix))); vf*=Math.max(0.3,Math.min(2.5,0.07/rmsActif(backBuf))); }
+  $("vdec").textContent=$("dec").value;
+  const sr=44100, debut=Math.max(0,off), saut=Math.max(0,-off);
+  const queue=Math.max(E.rev==="eglise"?3.5:E.rev==="salle"?1.5:0, E.echo?2.5:0);
+  const dur=Math.max(backBuf.duration, debut+voix.duration-saut)+0.3+(dose>0?queue:0);
+  const oc=new OfflineAudioContext(1,Math.ceil(dur*sr),sr);
+  const sb=oc.createBufferSource(); sb.buffer=backBuf; const gb=oc.createGain(); gb.gain.value=vf; sb.connect(gb); gb.connect(oc.destination); sb.start(0);
+  const modeVI=$("vi_mode").value, inst=$("vi_inst").value, octVI=parseInt($("vi_oct").value), volVI=parseFloat($("vi_vol").value);
+  const bus=oc.createGain(); const sv=oc.createBufferSource(); sv.buffer=voix; const gv=oc.createGain(); gv.gain.value=(modeVI==="remplacer")?0:vv;
+  sv.connect(gv); gv.connect(bus);
+  if(modeVI!=="none"){
+    const notes=await preparerNotes(); const gi=oc.createGain(); gi.gain.value=volVI; gi.connect(bus);
+    for(const n of notes){ let tn=debut-saut+n.t, d=n.dur; if(tn+d<0) continue; if(tn<0){ d+=tn; tn=0; } jouerNote(oc,gi,inst,n.midi+(inst==="basse"?-12:0)+12*octVI,tn,d,n.vel); }
+  }
+  chaine(oc,bus,E,dose,sr).connect(oc.destination); sv.start(debut,saut);
+  const out=await oc.startRendering(); const d=out.getChannelData(0);
+  let pic=0; for(let i=0;i<d.length;i++){const a=Math.abs(d[i]); if(a>pic)pic=a;}
+  if(pic>0.95){const g=0.95/pic; for(let i=0;i<d.length;i++)d[i]*=g;}
+  lastData=d; lastSr=sr;
+  const blob=wav16(d,sr); if(lastUrl) URL.revokeObjectURL(lastUrl); lastUrl=URL.createObjectURL(blob);
+  $("res").src=lastUrl; $("dl").href=lastUrl; $("resultat").style.display="block"; window.__mixDuree=dur;
+}
+function mp3Blob(d,sr){
+  const enc=new lamejs.Mp3Encoder(1,sr,128), pcm=new Int16Array(d.length);
+  for(let i=0;i<d.length;i++){const x=Math.max(-1,Math.min(1,d[i])); pcm[i]=x<0?x*0x8000:x*0x7FFF;}
+  const out=[]; for(let i=0;i<pcm.length;i+=1152){ const b=enc.encodeBuffer(pcm.subarray(i,i+1152)); if(b.length) out.push(new Uint8Array(b)); }
+  const f=enc.flush(); if(f.length) out.push(new Uint8Array(f)); return new Blob(out,{type:"audio/mpeg"});
+}
+function telechargerMp3(){
+  if(!lastData) return;
+  if(typeof lamejs==="undefined"){ etat("Le MP3 n'est pas disponible (outil d'encodage non chargé). Utilisez le WAV."); return; }
+  try{ const u=URL.createObjectURL(mp3Blob(lastData,lastSr)); const a=document.createElement("a"); a.href=u; a.download="voix-et-musique.mp3"; document.body.appendChild(a); a.click(); a.remove(); etat("MP3 prêt : regardez les téléchargements de votre navigateur."); }
+  catch(e){ etat("Échec de l'encodage MP3 : "+(e.message||e)+". Utilisez le WAV."); }
+}
+
+/* ---------- branchements ---------- */
+$("chanter").onclick=demarrer; $("arreter").onclick=arreter; $("reprendre").onclick=reprendre; $("dlmp3").onclick=telechargerMp3;
+function majAt(){ $("at_force_v").textContent=Math.round(parseFloat($("at_force").value)*100); const t=parseFloat($("at_tau").value); $("at_tau_v").textContent= t<=0?"instantanée":Math.round(t*1000)+" ms"; }
+$("at_mode").addEventListener("change",()=>{ const m=$("at_mode").value; if(m==="robot"){ $("at_force").value=1; $("at_tau").value=0; } else if(m==="naturel"){ $("at_force").value=0.8; $("at_tau").value=0.08; } majAt(); });
+["at_force","at_tau"].forEach(i=>$(i).addEventListener("input",majAt));
+document.querySelectorAll(".fx,.at").forEach(e=>e.addEventListener("change",melanger));
+$("dec").addEventListener("change",()=>{ sauver(); melanger(); });
+$("dec").addEventListener("input",()=>{$("vdec").textContent=$("dec").value});
+document.querySelectorAll(".aj").forEach(b=>b.addEventListener("click",()=>ajuster(parseInt(b.dataset.d))));
+$("auto").addEventListener("click",()=>{ $("dec").value=autoMs; $("vdec").textContent=autoMs; try{localStorage.removeItem("mira_dec::"+profil)}catch(_){} $("info").textContent="Réglage automatique rétabli pour : "+typeAppareil+"."; melanger(); });
+boutons();
+</script></body></html>"""
+
+
+def gamme_pcs(cle):
+    """Notes (0-11) de la gamme d'une tonalite ABC (ex: 'G', 'Am'). Inconnue -> toutes les notes."""
+    try:
+        alt = _cle_vers_alterations(str(cle))
+        if not re.match(r"^[A-Ga-g]", str(cle).strip()):
+            return [1] * 12
+        pcs = [0] * 12
+        for lettre, base in NOTE_BASE.items():
+            pcs[(base + alt.get(lettre, 0)) % 12] = 1
+        return pcs
+    except Exception:
+        return [1] * 12
+
+
+def html_karaoke(octets, mime, bpm=100, pcs=None):
+    """Page HTML autonome : decompte, musique + micro, autotune, effets, melange dans le navigateur."""
+    pcs = pcs if pcs and len(pcs) == 12 else [1] * 12
+    return (KARAOKE_HTML.replace("__B64__", base64.b64encode(octets).decode())
+            .replace("__MIME__", mime).replace("__BPM__", str(int(max(30, min(240, bpm)))))
+            .replace("__PCS__", "[" + ",".join(str(int(x)) for x in pcs) + "]"))
+
+
+# ------------------------------------------------------- Claude (lecture)
+
+PROMPT_IMAGE = """Tu es un copiste musical expert. Lis la partition sur l'image et transcris-la en notation ABC (norme 2.1).
+Règles :
+- Une seule voix : la mélodie principale (portée du haut / chant). Ajoute les symboles d'accords entre guillemets ("Am7") s'ils sont imprimés.
+- Commence par X:1, T:, M:, L:, Q: (tempo, estime-le si absent), K: (armure et mode).
+- Respecte les altérations de l'armure, les dièses/bémols accidentels, les silences, les liaisons, les triolets et les reprises (|: :|).
+- Chaque mesure doit avoir exactement la durée indiquée par M: (sauf levée au début). Vérifie mesure par mesure.
+- Si un passage est illisible, fais ton meilleur choix de musicien et signale-le.
+Réponds avec : 1) le code ABC seul dans un bloc ```abc ... ```, 2) puis 2 à 4 lignes en français : tonalité/mesure/tempo détectés et les passages incertains (numéro de mesure)."""
+
+PROMPT_TEXTE = """Tu es un copiste musical expert. Convertis la description suivante en notation ABC (norme 2.1), une seule voix, avec X:1, T:, M:, L:, Q:, K:.
+L'utilisateur peut écrire en lettres (C D E), en solfège (do ré mi), en tablature simple, ou décrire une mélodie connue en mots.
+Chaque mesure doit avoir exactement la durée de M:. Réponds avec le code ABC seul dans un bloc ```abc ... ```, puis 1 à 3 lignes en français sur les choix que tu as faits."""
+
+PROMPT_CORRIGER = """Voici une partition en ABC et la liste des mesures dont la durée ne correspond pas au chiffrage.
+Corrige UNIQUEMENT les erreurs probables (durée d'une note, silence manquant, barre de mesure), sans changer le reste.
+Réponds avec le code ABC complet dans un bloc ```abc ... ``` puis 1 à 2 lignes en français expliquant ce que tu as changé."""
+
+
+def _texte(rep):
+    return "".join(b.text for b in rep.content if getattr(b, "type", "") == "text")
+
+
+def _extraire_abc(texte):
+    m = re.search(r"```(?:abc)?\s*\n(.*?)```", texte, re.S)
+    abc = (m.group(1) if m else texte).strip()
+    remarque = (texte[:m.start()] + texte[m.end():]).strip() if m else ""
+    return abc + "\n", remarque
+
+
+def preparer_image(octets, cote_max=1800):
+    """Redimensionne et convertit en JPEG (PIL). Retourne (octets, media_type)."""
+    try:
+        from PIL import Image, ImageOps
+        im = Image.open(io.BytesIO(octets))
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        if max(im.size) > cote_max:
+            im.thumbnail((cote_max, cote_max))
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=90)
+        return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return octets, "image/png" if octets[:4] == b"\x89PNG" else "image/jpeg"
+
+
+def abc_depuis_image(client, modele, octets, indications=""):
+    img, mt = preparer_image(octets)
+    consigne = PROMPT_IMAGE + (f"\nIndications de l'utilisateur : {indications}" if indications else "")
+    rep = client.messages.create(
+        model=modele, max_tokens=12000,
+        messages=[{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": mt, "data": base64.b64encode(img).decode()}},
+            {"type": "text", "text": consigne}]}])
+    return _extraire_abc(_texte(rep))
+
+
+def abc_depuis_description(client, modele, texte):
+    rep = client.messages.create(
+        model=modele, max_tokens=8000,
+        messages=[{"role": "user", "content": PROMPT_TEXTE + "\n\nDescription :\n" + texte}])
+    return _extraire_abc(_texte(rep))
+
+
+def corriger_abc(client, modele, abc, suspectes, meter):
+    liste = ", ".join(f"mesure {n} (durée lue {d} temps)" for n, d in suspectes)
+    rep = client.messages.create(
+        model=modele, max_tokens=8000,
+        messages=[{"role": "user", "content":
+                   f"{PROMPT_CORRIGER}\n\nChiffrage : {meter[0]}/{meter[1]}\nMesures suspectes : {liste}\n\n```abc\n{abc}\n```"}])
+    return _extraire_abc(_texte(rep))
+
+
+# ------------------------------------------------------ composition (agent)
+
+STYLES_COMPO = ["Afrobeat", "Mbalax (Sénégal)", "Highlife", "Rumba congolaise", "Zouk", "Reggae", "Pop", "Rock", "Blues",
+                "Jazz", "Bossa nova", "Salsa / latin", "Gospel", "Classique", "Ballade", "Valse", "Hip-hop (instrumental)", "Autre (précisez)"]
+TONALITES = ["Automatique", "C", "G", "D", "A", "E", "F", "Bb", "Eb", "Am", "Em", "Dm", "Gm", "Cm"]
+METRES = ["4/4", "3/4", "2/4", "6/8", "12/8"]
+CONSEILS_STYLE = {
+    "Afrobeat": "riff répété, syncopes, gamme pentatonique ou modale, accords simples (2 à 4) qui tournent, phrases en appel/réponse",
+    "Mbalax (Sénégal)": "cycles courts répétés, syncopes serrées, phrases en appel/réponse, mélodie modale, énergie soutenue",
+    "Highlife": "mélodie chantante en tierces, rythme ternaire ou binaire souple, progression I-IV-V joyeuse",
+    "Rumba congolaise": "mélodie fluide, tierces parallèles, rythme balancé, progression I-IV-V-I avec tournures mineures",
+    "Zouk": "tempo modéré, mélodie lyrique, accords mineurs 7e, rythme chaloupé",
+    "Reggae": "mélodie aérée avec beaucoup de silences, accents sur les contretemps, progression simple I-IV-V",
+    "Blues": "gamme blues, grille de 12 mesures si le nombre de mesures le permet, phrases en appel/réponse",
+    "Jazz": "accords enrichis (7e, 9e), enchaînements II-V-I, mélodie syncopée avec notes de passage",
+    "Bossa nova": "rythme syncopé caractéristique, accords enrichis (maj7, m7), mélodie douce",
+    "Valse": "chiffrage ternaire, accent sur le premier temps, mélodie chantante",
+    "Gospel": "mélodie expressive, accords riches, montée d'intensité, cadence plagale",
+    "Classique": "phrases équilibrées de 4 mesures, cadences claires (demi-cadence puis cadence parfaite)",
+}
+
+
+def imposer_entete(abc, mesure, tempo, tonalite):
+    """Force M: et Q: (et K: si choisie) dans l'entete ABC. Le corps de la musique n'est pas touche."""
+    lignes = abc.replace("\r", "").split("\n")
+    idx_k = next((i for i, l in enumerate(lignes) if re.match(r"^\s*K:", l)), None)
+    if idx_k is None:
+        return abc
+    titre = next((l.split(":", 1)[1].strip() for l in lignes[:idx_k] if l.strip().startswith("T:")), "Composition")
+    long_ = next((l.strip() for l in lignes[:idx_k] if l.strip().startswith("L:")), "L:1/8")
+    cle = lignes[idx_k].strip()
+    if tonalite and tonalite != "Automatique":
+        cle = "K:" + tonalite
+    entete = ["X:1", f"T:{titre}", f"M:{mesure}", long_, f"Q:1/4={int(tempo)}", cle]
+    return "\n".join(entete + lignes[idx_k + 1:]).strip() + "\n"
+
+
+def _diagnostic_composition(abc, nb_mesures):
+    a = lire_abc(abc)
+    n = max(0, len(a["barres"]) - 1)
+    problemes = []
+    if not a["events"]:
+        problemes.append("Aucune note n'a pu être lue.")
+    if n != nb_mesures:
+        problemes.append(f"La pièce compte {n} mesures, il en faut exactement {nb_mesures}.")
+    if a["mesures_suspectes"]:
+        liste = ", ".join(f"n°{k} ({d} temps lus au lieu de {a['mesure_beats']:g})" for k, d in a["mesures_suspectes"][:10])
+        problemes.append("Mesures dont la durée est fausse : " + liste + ".")
+    return a, n, problemes
+
+
+def composer_abc(client, modele, nb_mesures, tempo, style, mesure="4/4", tonalite="Automatique", ambiance="",
+                 richesse="Moyenne", avec_accords=True, tentatives=3):
+    """Agent compositeur : genere de l'ABC, le verifie (mesures, durees) et se corrige. Retourne un dict."""
+    conseil = CONSEILS_STYLE.get(style, "")
+    consigne = (
+        f"Compose une pièce originale en notation ABC 2.1.\n"
+        f"- Style : {style}" + (f" ({conseil})" if conseil else "") + "\n"
+        f"- Nombre de mesures : exactement {nb_mesures}, sans levée (la première mesure est complète).\n"
+        f"- Chiffrage : {mesure}. Tempo : {int(tempo)} à la noire.\n"
+        f"- Tonalité : {'au choix selon le style et l ambiance' if tonalite == 'Automatique' else tonalite}.\n"
+        f"- Ambiance : {ambiance or 'au choix, cohérente avec le style'}.\n"
+        f"- Richesse : {richesse} (simple = peu de notes différentes et rythmes réguliers ; riche = ornements et syncopes).\n"
+        + ("- Ajoute les symboles d'accords entre guillemets avant les notes (\"Am7\"), un à deux par mesure.\n" if avec_accords else "- Pas de symboles d'accords.\n")
+        + "Structure : motif clair, répétition avec variation, cadence finale sur la tonique.")
+    systeme = (
+        "Tu es un compositeur-arrangeur et copiste musical expert, formé à toutes les musiques du monde (africaines et universelles).\n"
+        "Règles ABC impératives :\n"
+        "1. Une seule voix mélodique. Entête : X:1, T:, M:, L:1/8, Q:, K:.\n"
+        "2. Écris TOUTES les mesures explicitement : pas de reprises |: :|, pas de voltas, pas de (3 triolets.\n"
+        "3. Chaque mesure doit avoir EXACTEMENT la durée du chiffrage. Avec L:1/8 : en 4/4 une mesure = 8 croches, en 3/4 = 6, en 2/4 = 4, en 6/8 = 6, en 12/8 = 12. Compte avant d'écrire la barre.\n"
+        "4. Sépare les mesures par |, termine par |].\n"
+        "5. Tessiture chantable (environ de C4 à G5). Pas de paroles, pas de commentaires dans le code.\n"
+        "Réponds par le code ABC seul dans un bloc ```abc ... ```, puis 2 à 3 lignes en français : tonalité, structure et idée du morceau.")
+    messages = [{"role": "user", "content": consigne}]
+    meilleur = None
+    for essai in range(max(1, tentatives)):
+        rep = client.messages.create(model=modele, max_tokens=9000, system=systeme, messages=messages)
+        texte = _texte(rep)
+        abc, remarque = _extraire_abc(texte)
+        abc = imposer_entete(abc, mesure, tempo, tonalite)
+        a, n, problemes = _diagnostic_composition(abc, nb_mesures)
+        score = (len(problemes), abs(n - nb_mesures))
+        if meilleur is None or score < meilleur["score"]:
+            meilleur = {"abc": abc, "remarque": remarque, "mesures": n, "problemes": problemes, "score": score, "essais": essai + 1}
+        if not problemes:
+            break
+        messages.append({"role": "assistant", "content": texte})
+        messages.append({"role": "user", "content":
+                         "Vérification automatique : " + " ".join(problemes) +
+                         " Corrige la partition (code ABC complet dans un bloc ```abc ```) en respectant les règles de durée, "
+                         f"avec exactement {nb_mesures} mesures de {mesure}."})
+    meilleur["ok"] = not meilleur["problemes"]
+    meilleur["essais"] = essai + 1
+    return meilleur
+
+
+# ------------------------------------------------------------------ UI
+
+def atelier_partition(client, modele):
+    import streamlit as st
+
+    st.header("🎼 Atelier partition")
+    st.caption("Donnez une partition (photo, texte, ABC ou MIDI) : Mira la lit, puis la joue avec l'instrument choisi. "
+               "Les sons sont synthétiques (maquette), pas des enregistrements réels.")
+
+    if "abc_pending" in st.session_state:
+        st.session_state["abc_box"] = st.session_state.pop("abc_pending")
+    st.session_state.setdefault("abc_box", "")
+    st.session_state.setdefault("part_notes", "")
+
+    onglets = st.tabs(["📷 Photo", "✍️ Texte", "🎼 Composer", "🔤 ABC", "🎹 MIDI"])
+
+    with onglets[0]:
+        fichier = st.file_uploader("Photo ou scan de la partition (JPG, PNG)", type=["jpg", "jpeg", "png"], key="part_img")
+        photo = st.camera_input("…ou prenez la photo directement", key="part_cam")
+        indic = st.text_input("Indication utile (facultatif)", placeholder="ex : clé de sol, seulement la mélodie du haut, tempo 90", key="part_ind")
+        precis = st.checkbox("Lecture plus précise (modèle Opus, plus coûteux)", key="part_opus")
+        if st.button("Lire la partition", key="btn_lire_img"):
+            src = fichier or photo
+            if src is None:
+                st.warning("Ajoutez d'abord une photo.")
+            else:
+                try:
+                    with st.spinner("Mira lit la partition…"):
+                        abc, rem = abc_depuis_image(client, "claude-opus-5-5" if precis else modele, src.getvalue(), indic)
+                    st.session_state["abc_pending"] = abc
+                    st.session_state["part_notes"] = rem
+                    st.rerun()
+                except Exception as e:
+                    if type(e).__name__ == "RerunException":
+                        raise
+                    st.error(f"Lecture impossible : {e}")
+
+    with onglets[1]:
+        st.write("Écrivez des notes en lettres ou en solfège, ou décrivez une mélodie en mots.")
+        txt = st.text_area("Notes", height=110, key="part_txt",
+                           placeholder="do ré mi fa sol:2 sol:2   ou   C D E F G:2   (octave : do5, durée : sol:2 = 2 temps, silence : r)")
+        c1, c2 = st.columns(2)
+        with c1:
+            btn_loc = st.button("Convertir (sans IA)", key="btn_txt_loc")
+        with c2:
+            btn_ia = st.button("Convertir avec Claude", key="btn_txt_ia")
+        if btn_loc and txt.strip():
+            abc, av = texte_vers_abc(txt)
+            st.session_state["abc_pending"] = abc
+            st.session_state["part_notes"] = " ".join(av)
+            st.rerun()
+        if btn_ia and txt.strip():
+            try:
+                with st.spinner("Claude transcrit…"):
+                    abc, rem = abc_depuis_description(client, modele, txt)
+                st.session_state["abc_pending"] = abc
+                st.session_state["part_notes"] = rem
+                st.rerun()
+            except Exception as e:
+                if type(e).__name__ == "RerunException":
+                    raise
+                st.error(f"Conversion impossible : {e}")
+
+    with onglets[2]:
+        st.write("Mira écrit une partition originale selon vos consignes, la vérifie (nombre de mesures, durée de chaque mesure) et se corrige si besoin.")
+        k1, k2 = st.columns(2)
+        with k1:
+            nb_m = st.slider("Nombre de mesures", 4, 64, 16, key="comp_mesures")
+            metre = st.selectbox("Chiffrage", METRES, key="comp_metre")
+        with k2:
+            tempo_c = st.slider("Tempo (battements/min)", 40, 220, 100, key="comp_tempo")
+            tona = st.selectbox("Tonalité", TONALITES, key="comp_tona")
+        style_c = st.selectbox("Style", STYLES_COMPO, key="comp_style")
+        style_libre = st.text_input("Précisez le style", placeholder="ex : mbalax lent façon Youssou N'Dour", key="comp_style_libre") if style_c.startswith("Autre") else ""
+        ambiance = st.text_input("Ambiance, thème (facultatif)", placeholder="ex : joyeux, pour une fête de famille ; ou nostalgique", key="comp_ambiance")
+        k3, k4 = st.columns(2)
+        with k3:
+            richesse = st.selectbox("Richesse", ["Simple", "Moyenne", "Riche"], index=1, key="comp_richesse")
+        with k4:
+            acc_c = st.checkbox("Avec symboles d'accords", True, key="comp_acc")
+        opus_c = st.checkbox("Composition plus poussée (modèle Opus, plus coûteux)", key="comp_opus")
+        if st.button("🎼 Composer la partition", key="btn_composer"):
+            try:
+                with st.spinner("Mira compose, puis vérifie les mesures…"):
+                    r = composer_abc(client, "claude-opus-5-5" if opus_c else modele, nb_m, tempo_c,
+                                     style_libre or style_c, metre, tona, ambiance, richesse, acc_c)
+                msg = (f"Composition : {r['mesures']} mesures, vérifiée en {r['essais']} essai(s). " if r["ok"]
+                       else f"Attention : après {r['essais']} essai(s), la partition compte {r['mesures']} mesures et des écarts subsistent : "
+                            + " ".join(r["problemes"]) + " Vous pouvez corriger le texte à la main ou relancer. ")
+                st.session_state["abc_pending"] = r["abc"]
+                st.session_state["part_notes"] = msg + (r["remarque"] or "")
+                st.rerun()
+            except Exception as e:
+                if type(e).__name__ == "RerunException":
+                    raise
+                st.error(f"Composition impossible : {e}")
+        st.caption("La partition apparaît dans la zone « Partition (ABC) » plus bas : vous pouvez la modifier, puis la jouer avec l'instrument de votre choix.")
+
+    with onglets[3]:
+        st.write("Le texte ABC ci-dessous est ce que Mira joue. Vous pouvez le coller ou le corriger à la main.")
+
+    with onglets[4]:
+        mid = st.file_uploader("Fichier MIDI (.mid)", type=["mid", "midi"], key="part_mid")
+        if st.button("Charger le MIDI", key="btn_mid"):
+            if mid is None:
+                st.warning("Ajoutez un fichier .mid.")
+            else:
+                try:
+                    notes, tp, av = lire_midi(mid.getvalue())
+                    st.session_state["midi_notes"] = (notes, tp)
+                    st.session_state["part_notes"] = " ".join(av) or f"MIDI chargé : {len(notes)} notes, tempo {tp:.0f}."
+                    st.session_state["abc_pending"] = ""
+                    st.rerun()
+                except Exception as e:
+                    if type(e).__name__ == "RerunException":
+                        raise
+                    st.error(f"MIDI illisible : {e}")
+
+    st.divider()
+    abc_txt = st.text_area("Partition (ABC)", key="abc_box", height=200)
+    if st.session_state.get("part_notes"):
+        st.info(st.session_state["part_notes"])
+
+    analyse = None
+    if abc_txt.strip():
+        try:
+            analyse = lire_abc(abc_txt)
+        except Exception as e:
+            st.error(f"ABC illisible : {e}")
+    elif st.session_state.get("midi_notes"):
+        notes, tp = st.session_state["midi_notes"]
+        analyse = {"titre": "MIDI", "events": notes, "accords": [], "tempo": tp, "tempo_indique": True,
+                   "meter": (4, 4), "cle": "?", "barres": [], "mesure_beats": 4.0,
+                   "mesures_suspectes": [], "avertissements": []}
+
+    if analyse is None:
+        st.caption("Chargez ou saisissez une partition pour continuer.")
+        return
+
+    st.write(f"**{analyse['titre']}** — {len(analyse['events'])} notes · mesure {analyse['meter'][0]}/{analyse['meter'][1]} · "
+             f"tonalité {analyse['cle']} · tempo {analyse['tempo']:.0f}")
+    for a in analyse["avertissements"]:
+        st.warning(a)
+    if analyse["mesures_suspectes"]:
+        liste = ", ".join(f"n°{n} ({d} temps)" for n, d in analyse["mesures_suspectes"][:12])
+        st.warning(f"Mesures dont la durée ne correspond pas au chiffrage : {liste}. "
+                   "Souvent une erreur de lecture de la photo.")
+        if st.button("Demander à Claude de corriger ces mesures", key="btn_corr"):
+            try:
+                with st.spinner("Correction…"):
+                    abc, rem = corriger_abc(client, modele, abc_txt, analyse["mesures_suspectes"], analyse["meter"])
+                st.session_state["abc_pending"] = abc
+                st.session_state["part_notes"] = rem
+                st.rerun()
+            except Exception as e:
+                if type(e).__name__ == "RerunException":
+                    raise
+                st.error(f"Correction impossible : {e}")
+
+    st.subheader("Jouer")
+    instrument = st.radio("Instrument", INSTRUMENTS, horizontal=True, key="part_instr")
+    c1, c2 = st.columns(2)
+    with c1:
+        tempo = st.slider("Tempo (battements/min)", 40, 220, int(max(40, min(220, round(analyse["tempo"])))), key="part_tempo")
+    with c2:
+        transpo = st.slider("Transposition (demi-tons)", -12, 12, 0, key="part_transpo")
+    reglages = dict(timbre=None, octave=0, accords=False, style_acc="Plaqués", instr_acc=None, timbre_acc=None, octave_acc=0,
+                    basse=True, source_accords="partition", grille="", repeter_grille=True, batterie=False, kit="Rock")
+    with st.expander("🎛️ Variations du son : timbre, grave/aigu, accords, batterie", expanded=True):
+        etiquette = "Kit de batterie" if instrument == "Batterie" else f"Timbre ({instrument.lower()})"
+        reglages["timbre"] = st.selectbox(etiquette, TIMBRES[instrument], key=f"part_timbre_{instrument}")
+        if instrument == "Batterie":
+            reglages["kit"] = reglages["timbre"]
+        else:
+            reglages["octave"] = st.slider("Registre : grave ← 0 → aigu (octaves)", -2, 2, 0, key=f"part_oct_{instrument}")
+            st.markdown("**Accompagnement**")
+            reglages["accords"] = st.checkbox("Ajouter des accords", True, key="part_acc_on")
+            if reglages["accords"]:
+                origine = st.radio("Origine des accords", ["Ceux de la partition", "Ma grille d'accords", "Mira propose des accords"],
+                                   key="part_acc_src")
+                if origine == "Ma grille d'accords":
+                    reglages["source_accords"] = "grille"
+                    reglages["grille"] = st.text_input("Grille (un accord par mesure ; durée en temps : F:2)", value="C Am F G", key="part_grille",
+                                                       help="Exemples : C Am F G   ou   Dm7 G7 Cmaj7   ou   Am:2 G:2 F C/E")
+                    reglages["repeter_grille"] = st.checkbox("Répéter la grille jusqu'à la fin", True, key="part_grille_rep")
+                elif origine == "Mira propose des accords":
+                    reglages["source_accords"] = "auto"
+                    st.caption("Proposition simple d'après la mélodie et la tonalité : à vérifier à l'oreille.")
+                else:
+                    reglages["source_accords"] = "partition"
+                    if not analyse["accords"]:
+                        st.info("Aucun accord n'est écrit dans cette partition : choisissez une grille ou laissez Mira en proposer.")
+                reglages["style_acc"] = st.selectbox("Style d'accompagnement", STYLES_ACCOMPAGNEMENT, key="part_style_acc")
+                reglages["instr_acc"] = st.selectbox("Instrument des accords", INSTR_ACCORDS, key="part_instr_acc")
+                if reglages["instr_acc"] != instrument:
+                    reglages["timbre_acc"] = st.selectbox(f"Timbre ({reglages['instr_acc'].lower()}, accords)", TIMBRES[reglages["instr_acc"]],
+                                                          key=f"part_timbre_acc_{reglages['instr_acc']}")
+                reglages["octave_acc"] = st.slider("Accords : grave ← 0 → aigu (octaves)", -1, 1, 0, key="part_oct_acc")
+                reglages["basse"] = st.checkbox("Ajouter une ligne de basse", True, key="part_basse_on")
+            reglages["batterie"] = st.checkbox("Ajouter une batterie", False, key="part_batt_on")
+            if reglages["batterie"]:
+                reglages["kit"] = st.selectbox("Kit de batterie", TIMBRES["Batterie"], key="part_kit")
+
+    if st.button("▶️ Jouer la partition", key="btn_jouer"):
+        try:
+            with st.spinner("Synthèse en cours…"):
+                y, midi, av, tp = rendre(analyse, instrument, tempo=tempo, transposition=transpo, **reglages)
+                wav = vers_wav(y)
+                mp3 = vers_mp3(wav)
+                mid_octets = ecrire_midi(midi, tp)
+            st.session_state["part_result"] = {"wav": wav, "mp3": mp3, "midi": mid_octets, "av": av, "tempo": tp, "pcs": gamme_pcs(analyse["cle"]),
+                                               "nom": f"{analyse['titre']} - {instrument} {reglages['timbre']}".replace("/", "-")}
+        except Exception as e:
+            st.error(f"Synthèse impossible : {e}")
+
+    if st.button("🎤 Chanter sur la musique", key="btn_chant"):
+        if not st.session_state.get("part_result"):
+            st.warning("Cliquez d'abord sur « Jouer la partition » pour préparer la musique.")
+        else:
+            st.session_state["chant_actif"] = True
+
+    res = st.session_state.get("part_result")
+    if st.session_state.get("chant_actif") and res:
+        st.subheader("🎤 Chanter sur la musique")
+        st.markdown("Mettez des **écouteurs**, puis appuyez sur **Chanter** : la musique et le micro démarrent ensemble. "
+                    "Vous pouvez chanter plus longtemps que la musique. Une erreur ? **Reprendre** repart du début.")
+        import streamlit.components.v1 as components
+        components.html(html_karaoke(res["mp3"] or res["wav"], "audio/mpeg" if res["mp3"] else "audio/wav", res.get("tempo", 100), res.get("pcs")), height=980, scrolling=True)
+        with st.expander("Méthode de secours (si le bouton Chanter ci-dessus ne marche pas)"):
+            st.audio(res["mp3"] or res["wav"], format="audio/mp3" if res["mp3"] else "audio/wav")
+            if not hasattr(st, "audio_input"):
+                st.error("Cette version de Streamlit ne propose pas l'enregistrement micro.")
+            else:
+                voix = st.audio_input("Enregistrez votre voix", key="voix_in")
+                c1, c2, c3 = st.columns(3)
+                with c1:
+                    dec = st.slider("Décalage voix (ms)", -1500, 1500, 0, 50, key="voix_dec",
+                                    help="Positif : la voix arrive plus tard. Négatif : plus tôt.")
+                with c2:
+                    vv = st.slider("Volume voix", 0.2, 2.0, 1.0, 0.1, key="voix_vol")
+                with c3:
+                    vf = st.slider("Volume musique", 0.2, 1.5, 0.8, 0.1, key="voix_fond")
+                if st.button("Mélanger la voix et la musique", key="btn_melange"):
+                    if voix is None:
+                        st.warning("Enregistrez d'abord votre voix.")
+                    else:
+                        try:
+                            with st.spinner("Mélange…"):
+                                v = decoder_voix(voix.getvalue())
+                                fond = wav_vers_signal(res["wav"])
+                                mix = melanger(fond, v, dec, vv, vf)
+                                wav = vers_wav(mix)
+                                mp3 = vers_mp3(wav)
+                            st.session_state["chant_result"] = {"wav": wav, "mp3": mp3, "nom": res["nom"] + " - avec voix"}
+                        except Exception as e:
+                            st.error(f"Mélange impossible : {e}")
+                cr = st.session_state.get("chant_result")
+                if cr:
+                    st.audio(cr["mp3"] or cr["wav"], format="audio/mp3" if cr["mp3"] else "audio/wav")
+                    st.download_button("Télécharger", cr["mp3"] or cr["wav"], file_name=cr["nom"] + (".mp3" if cr["mp3"] else ".wav"),
+                                       mime="audio/mpeg" if cr["mp3"] else "audio/wav", key="dl_chant")
+
+    if res:
+        for a in res["av"]:
+            st.warning(a)
+        st.audio(res["mp3"] or res["wav"], format="audio/mp3" if res["mp3"] else "audio/wav")
+        d1, d2 = st.columns(2)
+        with d1:
+            if res["mp3"]:
+                st.download_button("Télécharger en MP3", res["mp3"], file_name=res["nom"] + ".mp3", mime="audio/mpeg", key="dl_mp3")
+            else:
+                st.download_button("Télécharger en WAV", res["wav"], file_name=res["nom"] + ".wav", mime="audio/wav", key="dl_wav")
+        with d2:
+            st.download_button("Télécharger le MIDI", res["midi"], file_name=res["nom"] + ".mid", mime="audio/midi", key="dl_mid")
+        st.caption("Sons synthétiques : une maquette pour vérifier les notes et le rythme. "
+                   "Le MIDI peut être ouvert dans une appli pour obtenir des sons plus réalistes.")
