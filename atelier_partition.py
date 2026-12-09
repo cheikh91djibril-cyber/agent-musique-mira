@@ -951,7 +951,9 @@ button:disabled{opacity:.45}
 audio{width:100%;margin-top:8px}
 a#dl{display:inline-block;margin-top:8px;padding:10px 14px;border-radius:10px;background:#1e88e5;color:#fff;text-decoration:none}
 #resultat{display:none;margin-top:10px}
-</style></head><body>
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/lamejs/1.2.1/lame.min.js" onerror="window.__nolame=1"></script>
+</head><body>
 <div>
 <button id="chanter">🎤 Chanter</button>
 <button id="arreter" disabled>⏹ Arrêter</button>
@@ -970,6 +972,11 @@ a#dl{display:inline-block;margin-top:8px;padding:10px 14px;border-radius:10px;ba
 <div class="rg"><span style="min-width:150px">Volume voix</span><input id="vv" type="range" min="0.2" max="2" step="0.1" value="1"></div>
 <div class="rg"><span style="min-width:150px">Volume musique</span><input id="vf" type="range" min="0.2" max="1.5" step="0.1" value="0.8"></div>
 <div style="font-size:13px;opacity:.75">Voix en retard sur la musique : valeur plus négative (−). Voix en avance : valeur plus positive (+). Les boutons changent la valeur par petits pas.</div>
+<div class="rg"><span style="min-width:110px">Effet voix</span><select id="eff" style="font-size:16px;padding:8px;flex:1">
+<option value="none">Aucun</option><option value="salle">Salle (réverbération courte)</option><option value="eglise">Église (grande réverbération)</option>
+<option value="echo">Écho</option><option value="claire">Voix claire</option><option value="chaude">Voix chaude</option><option value="polie">Voix régulière (compression)</option></select></div>
+<div class="rg"><span style="min-width:110px">Dosage effet</span><input id="dose" type="range" min="0" max="1" step="0.05" value="0.6"></div>
+<button id="dlmp3">Télécharger (MP3)</button>
 <a id="dl" download="voix-et-musique.wav">Télécharger (WAV)</a>
 </div>
 <script>
@@ -977,7 +984,7 @@ const B64="__B64__", MIME="__MIME__";
 const $=id=>document.getElementById(id);
 const backing=new Audio("data:"+MIME+";base64,"+B64);
 let stream=null, rec=null, recording=false, voiceBuf=null, backBuf=null, lastUrl=null, timer=null, t0=0;
-let profil="inconnu", autoMs=0, typeAppareil="", appliqueAuto=false;
+let lastData=null, lastSr=44100; let profil="inconnu", autoMs=0, typeAppareil="", appliqueAuto=false;
 function etat(t){$("etat").textContent=t}
 function boutons(){ $("chanter").disabled=recording; $("arreter").disabled=!recording; $("reprendre").disabled=!(recording||voiceBuf); }
 function b64buf(b){const bin=atob(b);const u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return u.buffer}
@@ -992,9 +999,9 @@ function estimer(){
   let ent=0, sor=0, label="";
   try{ const t=stream.getAudioTracks()[0]; label=t.label||""; const st=t.getSettings?t.getSettings():{}; if(st.latency) ent=st.latency*1000; }catch(_){}
   try{ const AC=window.AudioContext||window.webkitAudioContext; const c=new AC(); sor=((c.outputLatency||0)+(c.baseLatency||0))*1000; c.close(); }catch(_){}
-  const L=label.toLowerCase(); let heur=70; typeAppareil="micro du téléphone";
-  if(/bluetooth|airpods|buds|\bbt\b|jabra|bose|jbl|sony|galaxy|oppo|huawei|xiaomi.*buds/.test(L)){ typeAppareil="écouteurs Bluetooth"; heur=180; }
-  else if(/usb|wired|headset|headphone|casque|jack|filaire/.test(L)){ typeAppareil="casque ou écouteurs filaires"; heur=40; }
+  const L=label.toLowerCase(); let heur=290; typeAppareil="micro du téléphone";
+  if(/bluetooth|airpods|buds|\bbt\b|jabra|bose|jbl|sony|galaxy|oppo|huawei|xiaomi.*buds/.test(L)){ typeAppareil="écouteurs Bluetooth"; heur=400; }
+  else if(/usb|wired|headset|headphone|casque|jack|filaire/.test(L)){ typeAppareil="casque ou écouteurs filaires"; heur=250; }
   const est=Math.max(sor+ent,heur)+30;
   autoMs=clampDec(-est); profil=label||typeAppareil;
   if(!appliqueAuto){
@@ -1047,24 +1054,60 @@ function wav16(d,sr){
   for(let i=0;i<n;i++){const x=Math.max(-1,Math.min(1,d[i])); v.setInt16(44+i*2,x<0?x*0x8000:x*0x7FFF,true);}
   return new Blob([buf],{type:"audio/wav"});
 }
+function filtre(oc,type,f,gain){ const b=oc.createBiquadFilter(); b.type=type; b.frequency.value=f; b.gain.value=gain; return b; }
+function reverbIR(oc,sec,sr){ const n=Math.floor(sec*sr), ir=oc.createBuffer(1,n,sr), x=ir.getChannelData(0);
+  for(let i=0;i<n;i++) x[i]=(Math.random()*2-1)*Math.pow(1-i/n,3.2); return ir; }
+function chaineVoix(oc,src,sortie,eff,dose,sr){
+  if(eff==="none"||dose<=0){ src.connect(sortie); return; }
+  if(eff==="salle"||eff==="eglise"){
+    const sec=eff==="eglise"?3.2:1.1, conv=oc.createConvolver(); conv.buffer=reverbIR(oc,sec,sr);
+    const sec_g=oc.createGain(); sec_g.gain.value=1-0.3*dose; const hum=oc.createGain(); hum.gain.value=dose*(eff==="eglise"?1.2:0.9);
+    src.connect(sec_g); sec_g.connect(sortie); src.connect(conv); conv.connect(hum); hum.connect(sortie); return; }
+  if(eff==="echo"){
+    const dl=oc.createDelay(1.0); dl.delayTime.value=0.33; const fb=oc.createGain(); fb.gain.value=0.25+0.3*dose;
+    const hum=oc.createGain(); hum.gain.value=0.35+0.5*dose; dl.connect(fb); fb.connect(dl);
+    src.connect(sortie); src.connect(dl); dl.connect(hum); hum.connect(sortie); return; }
+  if(eff==="claire"){ const a=filtre(oc,"highshelf",3500,7*dose), b=filtre(oc,"lowshelf",160,-3*dose); src.connect(b); b.connect(a); a.connect(sortie); return; }
+  if(eff==="chaude"){ const a=filtre(oc,"lowshelf",250,6*dose), b=filtre(oc,"highshelf",6000,-5*dose); src.connect(a); a.connect(b); b.connect(sortie); return; }
+  if(eff==="polie"){ const c=oc.createDynamicsCompressor(); c.threshold.value=-18-20*dose; c.ratio.value=2+4*dose; c.attack.value=0.005; c.release.value=0.2;
+    const g=oc.createGain(); g.gain.value=1+1.2*dose; src.connect(c); c.connect(g); g.connect(sortie); return; }
+  src.connect(sortie);
+}
+function mp3Blob(d,sr){
+  const enc=new lamejs.Mp3Encoder(1,sr,128), pcm=new Int16Array(d.length);
+  for(let i=0;i<d.length;i++){const x=Math.max(-1,Math.min(1,d[i])); pcm[i]=x<0?x*0x8000:x*0x7FFF;}
+  const out=[]; for(let i=0;i<pcm.length;i+=1152){ const b=enc.encodeBuffer(pcm.subarray(i,i+1152)); if(b.length) out.push(new Uint8Array(b)); }
+  const f=enc.flush(); if(f.length) out.push(new Uint8Array(f)); return new Blob(out,{type:"audio/mpeg"});
+}
+function telechargerMp3(){
+  if(!lastData){ return; }
+  if(typeof lamejs==="undefined"){ etat("Le MP3 n'est pas disponible (outil d'encodage non chargé). Utilisez le WAV."); return; }
+  try{ const u=URL.createObjectURL(mp3Blob(lastData,lastSr)); const a=document.createElement("a"); a.href=u; a.download="voix-et-musique.mp3"; document.body.appendChild(a); a.click(); a.remove(); etat("MP3 prêt : regardez les téléchargements de votre navigateur."); }
+  catch(e){ etat("Échec de l'encodage MP3 : "+(e.message||e)+". Utilisez le WAV."); }
+}
 async function melanger(){
   if(!voiceBuf||!backBuf) return;
   const off=parseInt($("dec").value)/1000, vv=parseFloat($("vv").value), vf=parseFloat($("vf").value);
+  const eff=$("eff").value, dose=parseFloat($("dose").value);
   $("vdec").textContent=$("dec").value;
   const sr=44100, debut=Math.max(0,off), saut=Math.max(0,-off);
-  const dur=Math.max(backBuf.duration, debut+voiceBuf.duration-saut)+0.3;
+  const queue=(eff==="eglise"?3.5:eff==="salle"?1.5:eff==="echo"?2.5:0);
+  const dur=Math.max(backBuf.duration, debut+voiceBuf.duration-saut)+0.3+queue;
   const oc=new OfflineAudioContext(1,Math.ceil(dur*sr),sr);
   const sb=oc.createBufferSource(); sb.buffer=backBuf; const gb=oc.createGain(); gb.gain.value=vf; sb.connect(gb); gb.connect(oc.destination); sb.start(0);
-  const sv=oc.createBufferSource(); sv.buffer=voiceBuf; const gv=oc.createGain(); gv.gain.value=vv; sv.connect(gv); gv.connect(oc.destination); sv.start(debut,saut);
+  const sv=oc.createBufferSource(); sv.buffer=voiceBuf; const gv=oc.createGain(); gv.gain.value=vv; gv.connect(oc.destination);
+  chaineVoix(oc,sv,gv,eff,dose,sr); sv.start(debut,saut);
   const out=await oc.startRendering(); const d=out.getChannelData(0);
   let pic=0; for(let i=0;i<d.length;i++){const a=Math.abs(d[i]); if(a>pic)pic=a;}
   if(pic>0.95){const g=0.95/pic; for(let i=0;i<d.length;i++)d[i]*=g;}
+  lastData=d; lastSr=sr;
   const blob=wav16(d,sr); if(lastUrl) URL.revokeObjectURL(lastUrl); lastUrl=URL.createObjectURL(blob);
   $("res").src=lastUrl; $("dl").href=lastUrl; $("resultat").style.display="block";
   window.__mixDuree=dur;
 }
 $("chanter").onclick=demarrer; $("arreter").onclick=arreter; $("reprendre").onclick=reprendre;
-["vv","vf"].forEach(i=>$(i).addEventListener("change",melanger));
+["vv","vf","eff","dose"].forEach(i=>$(i).addEventListener("change",melanger));
+$("dlmp3").addEventListener("click",telechargerMp3);
 $("dec").addEventListener("change",()=>{ sauver(); melanger(); });
 document.querySelectorAll(".aj").forEach(b=>b.addEventListener("click",()=>ajuster(parseInt(b.dataset.d))));
 $("auto").addEventListener("click",()=>{ $("dec").value=autoMs; $("vdec").textContent=autoMs; try{localStorage.removeItem("mira_dec::"+profil)}catch(_){} $("info").textContent="Réglage automatique rétabli pour : "+typeAppareil+"."; melanger(); });
@@ -1309,7 +1352,7 @@ def atelier_partition(client, modele):
         st.markdown("Mettez des **écouteurs**, puis appuyez sur **Chanter** : la musique et le micro démarrent ensemble. "
                     "Vous pouvez chanter plus longtemps que la musique. Une erreur ? **Reprendre** repart du début.")
         import streamlit.components.v1 as components
-        components.html(html_karaoke(res["mp3"] or res["wav"], "audio/mpeg" if res["mp3"] else "audio/wav"), height=520, scrolling=True)
+        components.html(html_karaoke(res["mp3"] or res["wav"], "audio/mpeg" if res["mp3"] else "audio/wav"), height=720, scrolling=True)
         with st.expander("Méthode de secours (si le bouton Chanter ci-dessus ne marche pas)"):
             st.audio(res["mp3"] or res["wav"], format="audio/mp3" if res["mp3"] else "audio/wav")
             if not hasattr(st, "audio_input"):
