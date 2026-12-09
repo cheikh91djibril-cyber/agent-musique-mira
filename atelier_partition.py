@@ -935,6 +935,120 @@ def melanger(fond, voix, decalage_ms=0, vol_voix=1.0, vol_fond=0.8):
     return out
 
 
+# ------------------------------------------------- karaoke (navigateur)
+
+KARAOKE_HTML = r"""<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:6px;color:#222;background:transparent}
+@media (prefers-color-scheme: dark){body{color:#eee}}
+button{font-size:16px;padding:12px 14px;margin:4px 6px 4px 0;border-radius:10px;border:1px solid #999;background:#f4f4f4;color:#222}
+button:disabled{opacity:.45}
+#chanter{background:#e53935;color:#fff;border-color:#e53935}
+#etat{margin:8px 0;font-size:15px;min-height:22px}
+.rg{display:flex;align-items:center;gap:8px;margin:6px 0;font-size:14px}
+.rg input{flex:1}
+audio{width:100%;margin-top:8px}
+a#dl{display:inline-block;margin-top:8px;padding:10px 14px;border-radius:10px;background:#1e88e5;color:#fff;text-decoration:none}
+#resultat{display:none;margin-top:10px}
+</style></head><body>
+<div>
+<button id="chanter">🎤 Chanter</button>
+<button id="arreter" disabled>⏹ Arrêter</button>
+<button id="reprendre" disabled>↺ Reprendre</button>
+</div>
+<div id="etat">Mettez des écouteurs, puis appuyez sur Chanter : la musique et le micro démarrent ensemble.</div>
+<div id="resultat">
+<b>Résultat : voix + musique</b>
+<audio id="res" controls></audio>
+<div class="rg"><span style="min-width:150px">Décalage voix : <span id="vdec">0</span> ms</span><input id="dec" type="range" min="-800" max="800" step="20" value="0"></div>
+<div class="rg"><span style="min-width:150px">Volume voix</span><input id="vv" type="range" min="0.2" max="2" step="0.1" value="1"></div>
+<div class="rg"><span style="min-width:150px">Volume musique</span><input id="vf" type="range" min="0.2" max="1.5" step="0.1" value="0.8"></div>
+<div style="font-size:13px;opacity:.75">Voix en retard sur la musique : mettez un décalage négatif. Voix en avance : positif.</div>
+<a id="dl" download="voix-et-musique.wav">Télécharger (WAV)</a>
+</div>
+<script>
+const B64="__B64__", MIME="__MIME__";
+const $=id=>document.getElementById(id);
+const backing=new Audio("data:"+MIME+";base64,"+B64);
+let stream=null, rec=null, recording=false, voiceBuf=null, backBuf=null, lastUrl=null, timer=null, t0=0;
+function etat(t){$("etat").textContent=t}
+function boutons(){ $("chanter").disabled=recording; $("arreter").disabled=!recording; $("reprendre").disabled=!(recording||voiceBuf); }
+function b64buf(b){const bin=atob(b);const u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return u.buffer}
+async function micro(){
+  if(stream && stream.getTracks().every(t=>t.readyState==="live")) return stream;
+  stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:false,autoGainControl:false}});
+  return stream;
+}
+async function demarrer(){
+  if(recording) return;
+  try{ await micro(); }catch(e){ etat("Micro indisponible ou refusé : "+(e.message||e)); return; }
+  const morceaux=[]; const r=new MediaRecorder(stream); rec=r; r.annule=false;
+  r.ondataavailable=e=>{ if(e.data&&e.data.size) morceaux.push(e.data); };
+  r.onstop=async()=>{ if(r.annule||r!==rec) return; recording=false; clearInterval(timer); boutons();
+    await traiter(new Blob(morceaux,{type:r.mimeType||"audio/webm"})); };
+  backing.pause(); backing.currentTime=0;
+  r.start();
+  try{ await backing.play(); }
+  catch(e){ r.annule=true; try{r.stop()}catch(_){} etat("Le navigateur a bloqué la musique. Appuyez encore une fois sur Chanter."); return; }
+  recording=true; t0=Date.now(); boutons();
+  timer=setInterval(()=>etat("🔴 Enregistrement… "+((Date.now()-t0)/1000).toFixed(0)+" s"+(backing.ended?" (musique finie, continuez ou appuyez sur Arrêter)":" (musique en cours)")),250);
+  etat("🔴 Enregistrement…");
+}
+function arreter(){ if(!recording) return; backing.pause(); etat("Traitement…"); rec.stop(); }
+function reprendre(){
+  if(recording){ rec.annule=true; try{rec.stop()}catch(_){} recording=false; clearInterval(timer); }
+  voiceBuf=null; $("resultat").style.display="none"; boutons();
+  etat("On reprend depuis le début…");
+  setTimeout(demarrer,200);
+}
+async function traiter(blob){
+  try{
+    const AC=window.AudioContext||window.webkitAudioContext; const c=new AC();
+    voiceBuf=await c.decodeAudioData(await blob.arrayBuffer());
+    if(!backBuf) backBuf=await c.decodeAudioData(b64buf(B64));
+    c.close();
+    await melanger(); boutons();
+    etat("Terminé. Écoutez le résultat ci-dessous, réglez le décalage si besoin, ou appuyez sur Reprendre.");
+  }catch(e){ etat("Impossible de traiter l'enregistrement : "+(e.message||e)); }
+}
+function wav16(d,sr){
+  const n=d.length, buf=new ArrayBuffer(44+n*2), v=new DataView(buf);
+  const w=(o,t)=>{for(let i=0;i<t.length;i++)v.setUint8(o+i,t.charCodeAt(i))};
+  w(0,"RIFF"); v.setUint32(4,36+n*2,true); w(8,"WAVEfmt "); v.setUint32(16,16,true); v.setUint16(20,1,true);
+  v.setUint16(22,1,true); v.setUint32(24,sr,true); v.setUint32(28,sr*2,true); v.setUint16(32,2,true); v.setUint16(34,16,true);
+  w(36,"data"); v.setUint32(40,n*2,true);
+  for(let i=0;i<n;i++){const x=Math.max(-1,Math.min(1,d[i])); v.setInt16(44+i*2,x<0?x*0x8000:x*0x7FFF,true);}
+  return new Blob([buf],{type:"audio/wav"});
+}
+async function melanger(){
+  if(!voiceBuf||!backBuf) return;
+  const off=parseInt($("dec").value)/1000, vv=parseFloat($("vv").value), vf=parseFloat($("vf").value);
+  $("vdec").textContent=$("dec").value;
+  const sr=44100, debut=Math.max(0,off), saut=Math.max(0,-off);
+  const dur=Math.max(backBuf.duration, debut+voiceBuf.duration-saut)+0.3;
+  const oc=new OfflineAudioContext(1,Math.ceil(dur*sr),sr);
+  const sb=oc.createBufferSource(); sb.buffer=backBuf; const gb=oc.createGain(); gb.gain.value=vf; sb.connect(gb); gb.connect(oc.destination); sb.start(0);
+  const sv=oc.createBufferSource(); sv.buffer=voiceBuf; const gv=oc.createGain(); gv.gain.value=vv; sv.connect(gv); gv.connect(oc.destination); sv.start(debut,saut);
+  const out=await oc.startRendering(); const d=out.getChannelData(0);
+  let pic=0; for(let i=0;i<d.length;i++){const a=Math.abs(d[i]); if(a>pic)pic=a;}
+  if(pic>0.95){const g=0.95/pic; for(let i=0;i<d.length;i++)d[i]*=g;}
+  const blob=wav16(d,sr); if(lastUrl) URL.revokeObjectURL(lastUrl); lastUrl=URL.createObjectURL(blob);
+  $("res").src=lastUrl; $("dl").href=lastUrl; $("resultat").style.display="block";
+  window.__mixDuree=dur;
+}
+$("chanter").onclick=demarrer; $("arreter").onclick=arreter; $("reprendre").onclick=reprendre;
+["dec","vv","vf"].forEach(i=>$(i).addEventListener("change",melanger));
+$("dec").addEventListener("input",()=>{$("vdec").textContent=$("dec").value});
+boutons();
+</script></body></html>"""
+
+
+def html_karaoke(octets, mime):
+    """Page HTML autonome : un bouton lance musique + micro, puis melange dans le navigateur."""
+    return KARAOKE_HTML.replace("__B64__", base64.b64encode(octets).decode()).replace("__MIME__", mime)
+
+
 # ------------------------------------------------------- Claude (lecture)
 
 PROMPT_IMAGE = """Tu es un copiste musical expert. Lis la partition sur l'image et transcris-la en notation ABC (norme 2.1).
@@ -1163,46 +1277,43 @@ def atelier_partition(client, modele):
     res = st.session_state.get("part_result")
     if st.session_state.get("chant_actif") and res:
         st.subheader("🎤 Chanter sur la musique")
-        st.markdown("1. **Mettez des écouteurs** (sinon le micro capte la musique).  \n"
-                    "2. Lancez la musique avec le lecteur ci-dessous.  \n"
-                    "3. Juste après, appuyez sur le micro et chantez.  \n"
-                    "4. Arrêtez l'enregistrement, puis cliquez sur « Mélanger ».")
-        st.audio(res["mp3"] or res["wav"], format="audio/mp3" if res["mp3"] else "audio/wav")
-        if not hasattr(st, "audio_input"):
-            st.error("Cette version de Streamlit ne propose pas l'enregistrement micro.")
-        else:
-            voix = st.audio_input("Enregistrez votre voix", key="voix_in")
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                dec = st.slider("Décalage voix (ms)", -1500, 1500, 0, 50, key="voix_dec",
-                                help="Positif : la voix arrive plus tard. Négatif : plus tôt.")
-            with c2:
-                vv = st.slider("Volume voix", 0.2, 2.0, 1.0, 0.1, key="voix_vol")
-            with c3:
-                vf = st.slider("Volume musique", 0.2, 1.5, 0.8, 0.1, key="voix_fond")
-            if st.button("Mélanger la voix et la musique", key="btn_melange"):
-                if voix is None:
-                    st.warning("Enregistrez d'abord votre voix.")
-                else:
-                    try:
-                        with st.spinner("Mélange…"):
-                            v = decoder_voix(voix.getvalue())
-                            fond = wav_vers_signal(res["wav"])
-                            mix = melanger(fond, v, dec, vv, vf)
-                            wav = vers_wav(mix)
-                            mp3 = vers_mp3(wav)
-                        st.session_state["chant_result"] = {"wav": wav, "mp3": mp3, "nom": res["nom"] + " - avec voix"}
-                    except Exception as e:
-                        st.error(f"Mélange impossible : {e}")
-            cr = st.session_state.get("chant_result")
-            if cr:
-                st.write("**Résultat : voix + musique**")
-                st.audio(cr["mp3"] or cr["wav"], format="audio/mp3" if cr["mp3"] else "audio/wav")
-                if cr["mp3"]:
-                    st.download_button("Télécharger (MP3)", cr["mp3"], file_name=cr["nom"] + ".mp3", mime="audio/mpeg", key="dl_chant")
-                else:
-                    st.download_button("Télécharger (WAV)", cr["wav"], file_name=cr["nom"] + ".wav", mime="audio/wav", key="dl_chant")
-                st.caption("Si la voix est en retard ou en avance sur la musique, changez le décalage et mélangez à nouveau.")
+        st.markdown("Mettez des **écouteurs**, puis appuyez sur **Chanter** : la musique et le micro démarrent ensemble. "
+                    "Vous pouvez chanter plus longtemps que la musique. Une erreur ? **Reprendre** repart du début.")
+        import streamlit.components.v1 as components
+        components.html(html_karaoke(res["mp3"] or res["wav"], "audio/mpeg" if res["mp3"] else "audio/wav"), height=520, scrolling=True)
+        with st.expander("Méthode de secours (si le bouton Chanter ci-dessus ne marche pas)"):
+            st.audio(res["mp3"] or res["wav"], format="audio/mp3" if res["mp3"] else "audio/wav")
+            if not hasattr(st, "audio_input"):
+                st.error("Cette version de Streamlit ne propose pas l'enregistrement micro.")
+            else:
+                voix = st.audio_input("Enregistrez votre voix", key="voix_in")
+                c1, c2, c3 = st.columns(3)
+                with c1:
+                    dec = st.slider("Décalage voix (ms)", -1500, 1500, 0, 50, key="voix_dec",
+                                    help="Positif : la voix arrive plus tard. Négatif : plus tôt.")
+                with c2:
+                    vv = st.slider("Volume voix", 0.2, 2.0, 1.0, 0.1, key="voix_vol")
+                with c3:
+                    vf = st.slider("Volume musique", 0.2, 1.5, 0.8, 0.1, key="voix_fond")
+                if st.button("Mélanger la voix et la musique", key="btn_melange"):
+                    if voix is None:
+                        st.warning("Enregistrez d'abord votre voix.")
+                    else:
+                        try:
+                            with st.spinner("Mélange…"):
+                                v = decoder_voix(voix.getvalue())
+                                fond = wav_vers_signal(res["wav"])
+                                mix = melanger(fond, v, dec, vv, vf)
+                                wav = vers_wav(mix)
+                                mp3 = vers_mp3(wav)
+                            st.session_state["chant_result"] = {"wav": wav, "mp3": mp3, "nom": res["nom"] + " - avec voix"}
+                        except Exception as e:
+                            st.error(f"Mélange impossible : {e}")
+                cr = st.session_state.get("chant_result")
+                if cr:
+                    st.audio(cr["mp3"] or cr["wav"], format="audio/mp3" if cr["mp3"] else "audio/wav")
+                    st.download_button("Télécharger", cr["mp3"] or cr["wav"], file_name=cr["nom"] + (".mp3" if cr["mp3"] else ".wav"),
+                                       mime="audio/mpeg" if cr["mp3"] else "audio/wav", key="dl_chant")
 
     if res:
         for a in res["av"]:
