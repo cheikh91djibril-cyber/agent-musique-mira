@@ -961,10 +961,15 @@ a#dl{display:inline-block;margin-top:8px;padding:10px 14px;border-radius:10px;ba
 <div id="resultat">
 <b>Résultat : voix + musique</b>
 <audio id="res" controls></audio>
-<div class="rg"><span style="min-width:150px">Décalage voix : <span id="vdec">0</span> ms</span><input id="dec" type="range" min="-800" max="800" step="20" value="0"></div>
+<div id="info" style="font-size:13px;opacity:.85;margin:4px 0"></div>
+<div style="font-size:18px;margin:6px 0"><b>Décalage voix : <span id="vdec">0</span> ms</b></div>
+<div>
+<button class="aj" data-d="-20">−20</button><button class="aj" data-d="-5">−5</button><button class="aj" data-d="5">+5</button><button class="aj" data-d="20">+20</button><button id="auto">Auto</button>
+</div>
+<div class="rg"><input id="dec" type="range" min="-500" max="300" step="5" value="0"></div>
 <div class="rg"><span style="min-width:150px">Volume voix</span><input id="vv" type="range" min="0.2" max="2" step="0.1" value="1"></div>
 <div class="rg"><span style="min-width:150px">Volume musique</span><input id="vf" type="range" min="0.2" max="1.5" step="0.1" value="0.8"></div>
-<div style="font-size:13px;opacity:.75">Voix en retard sur la musique : mettez un décalage négatif. Voix en avance : positif.</div>
+<div style="font-size:13px;opacity:.75">Voix en retard sur la musique : valeur plus négative (−). Voix en avance : valeur plus positive (+). Les boutons changent la valeur par petits pas.</div>
 <a id="dl" download="voix-et-musique.wav">Télécharger (WAV)</a>
 </div>
 <script>
@@ -972,14 +977,35 @@ const B64="__B64__", MIME="__MIME__";
 const $=id=>document.getElementById(id);
 const backing=new Audio("data:"+MIME+";base64,"+B64);
 let stream=null, rec=null, recording=false, voiceBuf=null, backBuf=null, lastUrl=null, timer=null, t0=0;
+let profil="inconnu", autoMs=0, typeAppareil="", appliqueAuto=false;
 function etat(t){$("etat").textContent=t}
 function boutons(){ $("chanter").disabled=recording; $("arreter").disabled=!recording; $("reprendre").disabled=!(recording||voiceBuf); }
 function b64buf(b){const bin=atob(b);const u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return u.buffer}
 async function micro(){
   if(stream && stream.getTracks().every(t=>t.readyState==="live")) return stream;
   stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:false,autoGainControl:false}});
+  try{ estimer(); }catch(_){}
   return stream;
 }
+function clampDec(v){ return Math.max(-500,Math.min(300,Math.round(v/5)*5)); }
+function estimer(){
+  let ent=0, sor=0, label="";
+  try{ const t=stream.getAudioTracks()[0]; label=t.label||""; const st=t.getSettings?t.getSettings():{}; if(st.latency) ent=st.latency*1000; }catch(_){}
+  try{ const AC=window.AudioContext||window.webkitAudioContext; const c=new AC(); sor=((c.outputLatency||0)+(c.baseLatency||0))*1000; c.close(); }catch(_){}
+  const L=label.toLowerCase(); let heur=70; typeAppareil="micro du téléphone";
+  if(/bluetooth|airpods|buds|\bbt\b|jabra|bose|jbl|sony|galaxy|oppo|huawei|xiaomi.*buds/.test(L)){ typeAppareil="écouteurs Bluetooth"; heur=180; }
+  else if(/usb|wired|headset|headphone|casque|jack|filaire/.test(L)){ typeAppareil="casque ou écouteurs filaires"; heur=40; }
+  const est=Math.max(sor+ent,heur)+30;
+  autoMs=clampDec(-est); profil=label||typeAppareil;
+  if(!appliqueAuto){
+    appliqueAuto=true; let mem=null; try{ mem=localStorage.getItem("mira_dec::"+profil); }catch(_){}
+    if(mem!==null && !isNaN(parseInt(mem))){ $("dec").value=clampDec(parseInt(mem)); $("info").textContent="Réglage mémorisé pour : "+typeAppareil+"."; }
+    else { $("dec").value=autoMs; $("info").textContent="Réglage automatique pour : "+typeAppareil+" (estimation, à ajuster finement)."; }
+    $("vdec").textContent=$("dec").value;
+  }
+}
+function sauver(){ try{ localStorage.setItem("mira_dec::"+profil,$("dec").value); }catch(_){} }
+function ajuster(d){ $("dec").value=clampDec(parseInt($("dec").value)+d); $("vdec").textContent=$("dec").value; sauver(); melanger(); }
 async function demarrer(){
   if(recording) return;
   try{ await micro(); }catch(e){ etat("Micro indisponible ou refusé : "+(e.message||e)); return; }
@@ -1038,7 +1064,10 @@ async function melanger(){
   window.__mixDuree=dur;
 }
 $("chanter").onclick=demarrer; $("arreter").onclick=arreter; $("reprendre").onclick=reprendre;
-["dec","vv","vf"].forEach(i=>$(i).addEventListener("change",melanger));
+["vv","vf"].forEach(i=>$(i).addEventListener("change",melanger));
+$("dec").addEventListener("change",()=>{ sauver(); melanger(); });
+document.querySelectorAll(".aj").forEach(b=>b.addEventListener("click",()=>ajuster(parseInt(b.dataset.d))));
+$("auto").addEventListener("click",()=>{ $("dec").value=autoMs; $("vdec").textContent=autoMs; try{localStorage.removeItem("mira_dec::"+profil)}catch(_){} $("info").textContent="Réglage automatique rétabli pour : "+typeAppareil+"."; melanger(); });
 $("dec").addEventListener("input",()=>{$("vdec").textContent=$("dec").value});
 boutons();
 </script></body></html>"""
