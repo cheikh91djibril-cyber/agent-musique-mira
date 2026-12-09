@@ -1675,6 +1675,103 @@ def corriger_abc(client, modele, abc, suspectes, meter):
     return _extraire_abc(_texte(rep))
 
 
+# ------------------------------------------------------ composition (agent)
+
+STYLES_COMPO = ["Afrobeat", "Mbalax (Sénégal)", "Highlife", "Rumba congolaise", "Zouk", "Reggae", "Pop", "Rock", "Blues",
+                "Jazz", "Bossa nova", "Salsa / latin", "Gospel", "Classique", "Ballade", "Valse", "Hip-hop (instrumental)", "Autre (précisez)"]
+TONALITES = ["Automatique", "C", "G", "D", "A", "E", "F", "Bb", "Eb", "Am", "Em", "Dm", "Gm", "Cm"]
+METRES = ["4/4", "3/4", "2/4", "6/8", "12/8"]
+CONSEILS_STYLE = {
+    "Afrobeat": "riff répété, syncopes, gamme pentatonique ou modale, accords simples (2 à 4) qui tournent, phrases en appel/réponse",
+    "Mbalax (Sénégal)": "cycles courts répétés, syncopes serrées, phrases en appel/réponse, mélodie modale, énergie soutenue",
+    "Highlife": "mélodie chantante en tierces, rythme ternaire ou binaire souple, progression I-IV-V joyeuse",
+    "Rumba congolaise": "mélodie fluide, tierces parallèles, rythme balancé, progression I-IV-V-I avec tournures mineures",
+    "Zouk": "tempo modéré, mélodie lyrique, accords mineurs 7e, rythme chaloupé",
+    "Reggae": "mélodie aérée avec beaucoup de silences, accents sur les contretemps, progression simple I-IV-V",
+    "Blues": "gamme blues, grille de 12 mesures si le nombre de mesures le permet, phrases en appel/réponse",
+    "Jazz": "accords enrichis (7e, 9e), enchaînements II-V-I, mélodie syncopée avec notes de passage",
+    "Bossa nova": "rythme syncopé caractéristique, accords enrichis (maj7, m7), mélodie douce",
+    "Valse": "chiffrage ternaire, accent sur le premier temps, mélodie chantante",
+    "Gospel": "mélodie expressive, accords riches, montée d'intensité, cadence plagale",
+    "Classique": "phrases équilibrées de 4 mesures, cadences claires (demi-cadence puis cadence parfaite)",
+}
+
+
+def imposer_entete(abc, mesure, tempo, tonalite):
+    """Force M: et Q: (et K: si choisie) dans l'entete ABC. Le corps de la musique n'est pas touche."""
+    lignes = abc.replace("\r", "").split("\n")
+    idx_k = next((i for i, l in enumerate(lignes) if re.match(r"^\s*K:", l)), None)
+    if idx_k is None:
+        return abc
+    titre = next((l.split(":", 1)[1].strip() for l in lignes[:idx_k] if l.strip().startswith("T:")), "Composition")
+    long_ = next((l.strip() for l in lignes[:idx_k] if l.strip().startswith("L:")), "L:1/8")
+    cle = lignes[idx_k].strip()
+    if tonalite and tonalite != "Automatique":
+        cle = "K:" + tonalite
+    entete = ["X:1", f"T:{titre}", f"M:{mesure}", long_, f"Q:1/4={int(tempo)}", cle]
+    return "\n".join(entete + lignes[idx_k + 1:]).strip() + "\n"
+
+
+def _diagnostic_composition(abc, nb_mesures):
+    a = lire_abc(abc)
+    n = max(0, len(a["barres"]) - 1)
+    problemes = []
+    if not a["events"]:
+        problemes.append("Aucune note n'a pu être lue.")
+    if n != nb_mesures:
+        problemes.append(f"La pièce compte {n} mesures, il en faut exactement {nb_mesures}.")
+    if a["mesures_suspectes"]:
+        liste = ", ".join(f"n°{k} ({d} temps lus au lieu de {a['mesure_beats']:g})" for k, d in a["mesures_suspectes"][:10])
+        problemes.append("Mesures dont la durée est fausse : " + liste + ".")
+    return a, n, problemes
+
+
+def composer_abc(client, modele, nb_mesures, tempo, style, mesure="4/4", tonalite="Automatique", ambiance="",
+                 richesse="Moyenne", avec_accords=True, tentatives=3):
+    """Agent compositeur : genere de l'ABC, le verifie (mesures, durees) et se corrige. Retourne un dict."""
+    conseil = CONSEILS_STYLE.get(style, "")
+    consigne = (
+        f"Compose une pièce originale en notation ABC 2.1.\n"
+        f"- Style : {style}" + (f" ({conseil})" if conseil else "") + "\n"
+        f"- Nombre de mesures : exactement {nb_mesures}, sans levée (la première mesure est complète).\n"
+        f"- Chiffrage : {mesure}. Tempo : {int(tempo)} à la noire.\n"
+        f"- Tonalité : {'au choix selon le style et l ambiance' if tonalite == 'Automatique' else tonalite}.\n"
+        f"- Ambiance : {ambiance or 'au choix, cohérente avec le style'}.\n"
+        f"- Richesse : {richesse} (simple = peu de notes différentes et rythmes réguliers ; riche = ornements et syncopes).\n"
+        + ("- Ajoute les symboles d'accords entre guillemets avant les notes (\"Am7\"), un à deux par mesure.\n" if avec_accords else "- Pas de symboles d'accords.\n")
+        + "Structure : motif clair, répétition avec variation, cadence finale sur la tonique.")
+    systeme = (
+        "Tu es un compositeur-arrangeur et copiste musical expert, formé à toutes les musiques du monde (africaines et universelles).\n"
+        "Règles ABC impératives :\n"
+        "1. Une seule voix mélodique. Entête : X:1, T:, M:, L:1/8, Q:, K:.\n"
+        "2. Écris TOUTES les mesures explicitement : pas de reprises |: :|, pas de voltas, pas de (3 triolets.\n"
+        "3. Chaque mesure doit avoir EXACTEMENT la durée du chiffrage. Avec L:1/8 : en 4/4 une mesure = 8 croches, en 3/4 = 6, en 2/4 = 4, en 6/8 = 6, en 12/8 = 12. Compte avant d'écrire la barre.\n"
+        "4. Sépare les mesures par |, termine par |].\n"
+        "5. Tessiture chantable (environ de C4 à G5). Pas de paroles, pas de commentaires dans le code.\n"
+        "Réponds par le code ABC seul dans un bloc ```abc ... ```, puis 2 à 3 lignes en français : tonalité, structure et idée du morceau.")
+    messages = [{"role": "user", "content": consigne}]
+    meilleur = None
+    for essai in range(max(1, tentatives)):
+        rep = client.messages.create(model=modele, max_tokens=9000, system=systeme, messages=messages)
+        texte = _texte(rep)
+        abc, remarque = _extraire_abc(texte)
+        abc = imposer_entete(abc, mesure, tempo, tonalite)
+        a, n, problemes = _diagnostic_composition(abc, nb_mesures)
+        score = (len(problemes), abs(n - nb_mesures))
+        if meilleur is None or score < meilleur["score"]:
+            meilleur = {"abc": abc, "remarque": remarque, "mesures": n, "problemes": problemes, "score": score, "essais": essai + 1}
+        if not problemes:
+            break
+        messages.append({"role": "assistant", "content": texte})
+        messages.append({"role": "user", "content":
+                         "Vérification automatique : " + " ".join(problemes) +
+                         " Corrige la partition (code ABC complet dans un bloc ```abc ```) en respectant les règles de durée, "
+                         f"avec exactement {nb_mesures} mesures de {mesure}."})
+    meilleur["ok"] = not meilleur["problemes"]
+    meilleur["essais"] = essai + 1
+    return meilleur
+
+
 # ------------------------------------------------------------------ UI
 
 def atelier_partition(client, modele):
@@ -1689,7 +1786,7 @@ def atelier_partition(client, modele):
     st.session_state.setdefault("abc_box", "")
     st.session_state.setdefault("part_notes", "")
 
-    onglets = st.tabs(["📷 Photo", "✍️ Texte", "🔤 ABC", "🎹 MIDI"])
+    onglets = st.tabs(["📷 Photo", "✍️ Texte", "🎼 Composer", "🔤 ABC", "🎹 MIDI"])
 
     with onglets[0]:
         fichier = st.file_uploader("Photo ou scan de la partition (JPG, PNG)", type=["jpg", "jpeg", "png"], key="part_img")
@@ -1739,9 +1836,44 @@ def atelier_partition(client, modele):
                 st.error(f"Conversion impossible : {e}")
 
     with onglets[2]:
-        st.write("Le texte ABC ci-dessous est ce que Mira joue. Vous pouvez le coller ou le corriger à la main.")
+        st.write("Mira écrit une partition originale selon vos consignes, la vérifie (nombre de mesures, durée de chaque mesure) et se corrige si besoin.")
+        k1, k2 = st.columns(2)
+        with k1:
+            nb_m = st.slider("Nombre de mesures", 4, 64, 16, key="comp_mesures")
+            metre = st.selectbox("Chiffrage", METRES, key="comp_metre")
+        with k2:
+            tempo_c = st.slider("Tempo (battements/min)", 40, 220, 100, key="comp_tempo")
+            tona = st.selectbox("Tonalité", TONALITES, key="comp_tona")
+        style_c = st.selectbox("Style", STYLES_COMPO, key="comp_style")
+        style_libre = st.text_input("Précisez le style", placeholder="ex : mbalax lent façon Youssou N'Dour", key="comp_style_libre") if style_c.startswith("Autre") else ""
+        ambiance = st.text_input("Ambiance, thème (facultatif)", placeholder="ex : joyeux, pour une fête de famille ; ou nostalgique", key="comp_ambiance")
+        k3, k4 = st.columns(2)
+        with k3:
+            richesse = st.selectbox("Richesse", ["Simple", "Moyenne", "Riche"], index=1, key="comp_richesse")
+        with k4:
+            acc_c = st.checkbox("Avec symboles d'accords", True, key="comp_acc")
+        opus_c = st.checkbox("Composition plus poussée (modèle Opus, plus coûteux)", key="comp_opus")
+        if st.button("🎼 Composer la partition", key="btn_composer"):
+            try:
+                with st.spinner("Mira compose, puis vérifie les mesures…"):
+                    r = composer_abc(client, "claude-opus-5-5" if opus_c else modele, nb_m, tempo_c,
+                                     style_libre or style_c, metre, tona, ambiance, richesse, acc_c)
+                msg = (f"Composition : {r['mesures']} mesures, vérifiée en {r['essais']} essai(s). " if r["ok"]
+                       else f"Attention : après {r['essais']} essai(s), la partition compte {r['mesures']} mesures et des écarts subsistent : "
+                            + " ".join(r["problemes"]) + " Vous pouvez corriger le texte à la main ou relancer. ")
+                st.session_state["abc_pending"] = r["abc"]
+                st.session_state["part_notes"] = msg + (r["remarque"] or "")
+                st.rerun()
+            except Exception as e:
+                if type(e).__name__ == "RerunException":
+                    raise
+                st.error(f"Composition impossible : {e}")
+        st.caption("La partition apparaît dans la zone « Partition (ABC) » plus bas : vous pouvez la modifier, puis la jouer avec l'instrument de votre choix.")
 
     with onglets[3]:
+        st.write("Le texte ABC ci-dessous est ce que Mira joue. Vous pouvez le coller ou le corriger à la main.")
+
+    with onglets[4]:
         mid = st.file_uploader("Fichier MIDI (.mid)", type=["mid", "midi"], key="part_mid")
         if st.button("Charger le MIDI", key="btn_mid"):
             if mid is None:
@@ -1871,48 +2003,4 @@ def atelier_partition(client, modele):
         with st.expander("Méthode de secours (si le bouton Chanter ci-dessus ne marche pas)"):
             st.audio(res["mp3"] or res["wav"], format="audio/mp3" if res["mp3"] else "audio/wav")
             if not hasattr(st, "audio_input"):
-                st.error("Cette version de Streamlit ne propose pas l'enregistrement micro.")
-            else:
-                voix = st.audio_input("Enregistrez votre voix", key="voix_in")
-                c1, c2, c3 = st.columns(3)
-                with c1:
-                    dec = st.slider("Décalage voix (ms)", -1500, 1500, 0, 50, key="voix_dec",
-                                    help="Positif : la voix arrive plus tard. Négatif : plus tôt.")
-                with c2:
-                    vv = st.slider("Volume voix", 0.2, 2.0, 1.0, 0.1, key="voix_vol")
-                with c3:
-                    vf = st.slider("Volume musique", 0.2, 1.5, 0.8, 0.1, key="voix_fond")
-                if st.button("Mélanger la voix et la musique", key="btn_melange"):
-                    if voix is None:
-                        st.warning("Enregistrez d'abord votre voix.")
-                    else:
-                        try:
-                            with st.spinner("Mélange…"):
-                                v = decoder_voix(voix.getvalue())
-                                fond = wav_vers_signal(res["wav"])
-                                mix = melanger(fond, v, dec, vv, vf)
-                                wav = vers_wav(mix)
-                                mp3 = vers_mp3(wav)
-                            st.session_state["chant_result"] = {"wav": wav, "mp3": mp3, "nom": res["nom"] + " - avec voix"}
-                        except Exception as e:
-                            st.error(f"Mélange impossible : {e}")
-                cr = st.session_state.get("chant_result")
-                if cr:
-                    st.audio(cr["mp3"] or cr["wav"], format="audio/mp3" if cr["mp3"] else "audio/wav")
-                    st.download_button("Télécharger", cr["mp3"] or cr["wav"], file_name=cr["nom"] + (".mp3" if cr["mp3"] else ".wav"),
-                                       mime="audio/mpeg" if cr["mp3"] else "audio/wav", key="dl_chant")
-
-    if res:
-        for a in res["av"]:
-            st.warning(a)
-        st.audio(res["mp3"] or res["wav"], format="audio/mp3" if res["mp3"] else "audio/wav")
-        d1, d2 = st.columns(2)
-        with d1:
-            if res["mp3"]:
-                st.download_button("Télécharger en MP3", res["mp3"], file_name=res["nom"] + ".mp3", mime="audio/mpeg", key="dl_mp3")
-            else:
-                st.download_button("Télécharger en WAV", res["wav"], file_name=res["nom"] + ".wav", mime="audio/wav", key="dl_wav")
-        with d2:
-            st.download_button("Télécharger le MIDI", res["midi"], file_name=res["nom"] + ".mid", mime="audio/midi", key="dl_mid")
-        st.caption("Sons synthétiques : une maquette pour vérifier les notes et le rythme. "
-                   "Le MIDI peut être ouvert dans une appli pour obtenir des sons plus réalistes.")
+                st.error("Cette version de Streamlit ne propose p
