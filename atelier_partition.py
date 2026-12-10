@@ -110,8 +110,44 @@ def lire_abc(abc):
     en_attente = []                      # signes a poser sur la prochaine note (staccato, accent, doigte...)
     ouvert = {"hairpin": None, "pedale": None, "liaisons": []}
     debut_derniere = [0.0]
+    graces = []        # [debut, duree, hauteur, velocite, temps_de_la_note_principale]
+    graces_att = []    # hauteurs des petites notes en attente de leur note principale
+    marqueurs = []     # (temps, type, cible) : segno, coda, fine, tocoda, dc, ds
+    volta1 = None      # (index events, temps, index accords) au debut d'une 1re fin
+
+    def _noter_nav(txt):
+        """Reconnait D.S., D.C., Segno, Coda, To Coda, Fine (decoration ou annotation). Retourne True si c'en est un."""
+        n_ = re.sub(r"[\s.\-_]", "", txt.lower())
+        if n_ in ("tocoda", "dacoda", "alcoda"):
+            marqueurs.append((t, "tocoda", None))
+            return True
+        mm_ = re.match(r"^(dacapo|dc|dalsegno|ds)(.*)$", n_)
+        if mm_:
+            reste = mm_.group(2)
+            cible = "coda" if "coda" in reste else ("fine" if "fine" in reste else None)
+            marqueurs.append((t, "dc" if mm_.group(1) in ("dacapo", "dc") else "ds", cible))
+            return True
+        if n_ in ("segno", "fine", "coda"):
+            marqueurs.append((t, n_, None))
+            return True
+        return False
+
+    def _poser_graces(t_on):
+        """Petites notes d'agrement : jouees juste avant le temps de la note principale (la duree des mesures ne change pas)."""
+        n_ = len(graces_att)
+        if not n_:
+            return
+        chaque = 0.1 if n_ <= 3 else 0.06
+        deb = t_on - n_ * chaque
+        if deb < 0:
+            deb = t_on
+        for k_, h_ in enumerate(graces_att):
+            graces.append([deb + k_ * chaque, chaque * 1.2, h_, 0.6, t_on])
+        graces_att.clear()
 
     def _decoration(nom):
+        if _noter_nav(nom):
+            return
         if nom in NIVEAUX_DYN:
             expr["dyn"].append((t, nom))
             if nom == "sfz":
@@ -239,7 +275,10 @@ def lire_abc(abc):
                 if j < 0:
                     break
                 sym = s[i + 1:j].strip()
-                if sym and sym[0] in "ABCDEFG":
+                nav = sym.lstrip("^_<>@ ").strip()
+                if nav and _noter_nav(nav):
+                    expr["texte"].append((t, nav))
+                elif sym and sym[0] in "ABCDEFG":
                     accords.append((t, sym))
                 elif sym and sym[0] in "^_<>@" and sym[1:].strip():
                     expr["texte"].append((t, sym[1:].strip()))
@@ -253,7 +292,31 @@ def lire_abc(abc):
                 continue
             if c == "{":
                 j = s.find("}", i)
-                i = j + 1 if j > 0 else n
+                fin_g = j if j > 0 else n
+                contenu = s[i + 1:fin_g]
+                k = 0
+                while k < len(contenu):
+                    ch = contenu[k]
+                    if ch in "^_=" or ch in "ABCDEFGabcdefg":
+                        acc = ""
+                        while k < len(contenu) and contenu[k] in "^_=":
+                            acc += contenu[k]
+                            k += 1
+                        if k >= len(contenu) or contenu[k] not in "ABCDEFGabcdefg":
+                            continue
+                        lettre = contenu[k].upper()
+                        mini = contenu[k].islower()
+                        k += 1
+                        od = 0
+                        while k < len(contenu) and contenu[k] in ",'":
+                            od += 1 if contenu[k] == "'" else -1
+                            k += 1
+                        while k < len(contenu) and contenu[k] in "0123456789/":
+                            k += 1
+                        graces_att.append(hauteur(acc, lettre, od, mini))
+                    else:
+                        k += 1
+                i = fin_g + 1
                 continue
             if c == "(" and i + 1 < n and s[i + 1].isdigit():
                 m = re.match(r"\((\d)(?::(\d+))?(?::(\d+))?", s[i:])
@@ -290,20 +353,30 @@ def lire_abc(abc):
             if two in ("|:", "::", ":|") or c == "|" or (c == "[" and two == "[|"):
                 if two == ":|" or two == "::":
                     a, ta, ac = rep_debut
-                    copie = [list(e) for e in events[a:]]
-                    copie_ac = list(accords[ac:])
+                    if volta1 is not None and volta1[1] > ta + 1e-9 and volta1[0] >= a:
+                        tb = volta1[1]          # la reprise rejoue seulement jusqu'a la 1re fin (exclue)
+                        copie = [list(e) for e in events[a:volta1[0]]]
+                        copie_ac = list(accords[ac:volta1[2]])
+                    else:
+                        tb = t
+                        copie = [list(e) for e in events[a:]]
+                        copie_ac = list(accords[ac:])
+                    volta1 = None
                     d = t - ta
-                    if d > 0:
+                    longueur = tb - ta
+                    if d > 0 and longueur > 1e-9:
                         if t - barres[-1] > 1e-9:
                             barres.append(t)
-                        for bt in [x for x in barres if ta + 1e-9 < x <= t + 1e-9]:
+                        for bt in [x for x in barres if ta + 1e-9 < x <= tb + 1e-9]:
                             barres.append(bt + d)
-                        _dupliquer_expr(ta, t, d)
+                        _dupliquer_expr(ta, tb, d)
                         for e in copie:
                             events.append([e[0] + d, e[1], e[2], e[3]])
                         for (tt, sy) in copie_ac:
                             accords.append((tt + d, sy))
-                        t += d
+                        for g_ in [g for g in graces if ta - 1e-9 <= g[4] < tb - 1e-9]:
+                            graces.append([g_[0] + d, g_[1], g_[2], g_[3], g_[4] + d])
+                        t += longueur
                         bar_acc = {}
                 if two in ("|:", "::"):
                     rep_debut = (len(events), t, len(accords))
@@ -315,8 +388,12 @@ def lire_abc(abc):
                     barres.append(t)
                 bar_acc = {}
                 ties = {}
-                while i < n and (s[i].isdigit() or s[i] in "[]") and not (s[i] == "[" and i + 1 < n and s[i + 1] in "ABCDEFGabcdefg^_="):
+                debut_seg = i
+                while i < n and (s[i].isdigit() or s[i] in "[]") and not (s[i] == "[" and not (i + 1 < n and s[i + 1].isdigit())):
                     i += 1
+                seg = s[debut_seg:i]
+                if "1" in seg and "2" not in seg:
+                    volta1 = (len(events), t, len(accords))
                 continue
             if c == "[":
                 m = re.match(r"\[([A-Za-z]):([^\]]*)\]", s[i:])
@@ -326,6 +403,8 @@ def lire_abc(abc):
                     i += len(m.group(0))
                     continue
                 if i + 1 < n and s[i + 1].isdigit():
+                    if s[i + 1] == "1":
+                        volta1 = (len(events), t, len(accords))
                     i += 2
                     continue
                 j = s.find("]", i)
@@ -368,6 +447,7 @@ def lire_abc(abc):
                 if tuplet[0] > 0:
                     dur *= tuplet[1]
                     tuplet[0] -= 1
+                _poser_graces(t)
                 idx = []
                 for h in hauts:
                     if h in ties:
@@ -417,8 +497,10 @@ def lire_abc(abc):
                     derniere = ([], dur)
                     ties = {}
                     en_attente.clear()
+                    graces_att.clear()
                 else:
                     h = hauteur(acc, ch.upper(), od, ch.islower())
+                    _poser_graces(t)
                     if h in ties:
                         events[ties[h]][1] += dur
                         ix = ties.pop(h)
@@ -464,6 +546,12 @@ def lire_abc(abc):
     for cle in expr:
         expr[cle] = sorted(expr[cle], key=lambda e: e[0] if isinstance(e, tuple) else e)
 
+    sauts_txt = ""
+    if events and any(m_[1] in ("dc", "ds") for m_ in marqueurs):
+        res = _derouler_sauts(marqueurs, barres, t, events, accords, graces, expr)
+        if res:
+            events, accords, barres, graces, t, sauts_txt = res
+
     # verification des mesures
     longueur_mesure = meter[0] * 4 / meter[1]
     if meter[1] in (8,) and meter[0] % 3 == 0 and meter[0] > 3:
@@ -491,7 +579,82 @@ def lire_abc(abc):
         "meter": meter, "cle": cle_txt, "barres": barres,
         "mesure_beats": longueur_mesure, "mesures_suspectes": problemes,
         "avertissements": avert, "expression": expr,
+        "graces": [tuple(g[:4]) for g in graces], "sauts": sauts_txt,
     }
+
+
+def _derouler_sauts(marqueurs, barres, fin, events, accords, graces, expr):
+    """Suit D.C. / D.S. (al Fine, al Coda) : retourne les listes remises dans l'ordre de lecture, ou None."""
+    barres = sorted(barres)
+
+    def fin_mesure(x):
+        for b in barres:
+            if b > x + 1e-6:
+                return b
+        return fin
+
+    def num(x):
+        return sum(1 for b in barres if b <= x + 1e-9)
+    sauts = [m for m in marqueurs if m[1] in ("dc", "ds")]
+    if not sauts:
+        return None
+    tj, kind, cible = sauts[0][0], sauts[0][1], sauts[0][2]
+    t_j = fin_mesure(tj) if tj < fin - 1e-6 else fin
+    segnos = [m[0] for m in marqueurs if m[1] == "segno" and m[0] <= tj + 1e-6]
+    codas = [m[0] for m in marqueurs if m[1] == "coda"]
+    tocodas = [m[0] for m in marqueurs if m[1] == "tocoda"]
+    fines = [m[0] for m in marqueurs if m[1] == "fine" and m[0] < tj - 1e-6]
+    cible_t = 0.0
+    if kind == "ds" and segnos:
+        cible_t = segnos[-1]
+    segs = [(0.0, t_j)]
+    if cible == "coda" and (tocodas or len(codas) >= 2):
+        sortie = fin_mesure(tocodas[0] if tocodas else codas[0])
+        dest = codas[-1]
+        segs.append((cible_t, sortie))
+        if dest >= t_j - 1e-6:
+            segs.append((dest, fin))
+    elif fines:
+        segs.append((cible_t, fin_mesure(fines[0])))
+    else:
+        segs.append((cible_t, t_j))
+    segs = [(a, b) for (a, b) in segs if b > a + 1e-6]
+    if len(segs) < 2:
+        return None
+    ev, ac, ba, gr = [], [], [0.0], []
+    cles_t0 = ("dyn", "art", "doigt", "texte")
+    nouveau = {k: [] for k in expr}
+    curseur = 0.0
+    for (a, b) in segs:
+        off = curseur - a
+        for e in events:
+            if a - 1e-9 <= e[0] < b - 1e-9:
+                ev.append([e[0] + off, min(e[1], b - e[0]) if e[0] + e[1] > b + 1e-9 else e[1], e[2], e[3]])
+        for (tt, sy) in accords:
+            if a - 1e-9 <= tt < b - 1e-9:
+                ac.append((tt + off, sy))
+        for g in graces:
+            if a - 1e-9 <= g[4] < b - 1e-9:
+                gr.append([g[0] + off, g[1], g[2], g[3], g[4] + off])
+        for bt in barres:
+            if a + 1e-9 < bt <= b + 1e-9 and bt + off > ba[-1] + 1e-9:
+                ba.append(bt + off)
+        if curseur + (b - a) > ba[-1] + 1e-9:
+            ba.append(curseur + (b - a))
+        for k in cles_t0:
+            nouveau[k] += [(e[0] + off,) + tuple(e[1:]) for e in expr[k] if a - 1e-9 <= e[0] < b - 1e-9]
+        nouveau["souffle"] += [x + off for x in expr["souffle"] if a - 1e-9 <= x < b - 1e-9]
+        for k in ("hairpin", "slur", "pedale"):
+            nouveau[k] += [(e[0] + off, min(e[1], b) + off) + tuple(e[2:]) for e in expr[k] if a - 1e-9 <= e[0] < b - 1e-9]
+        curseur += b - a
+    for k in expr:
+        expr[k][:] = sorted(nouveau[k], key=lambda e: e[0] if isinstance(e, tuple) else e)
+    nom = {"dc": "D.C.", "ds": "D.S."}[kind] + (" al Coda" if cible == "coda" else " al Fine" if cible == "fine" else "")
+    morceaux = []
+    for (a, b) in segs:
+        d_, f_ = num(a + 1e-6), max(1, num(b - 1e-4))
+        morceaux.append(f"mes. {d_}" if d_ == f_ else f"mes. {d_}–{f_}")
+    return ev, ac, ba, gr, curseur, f"{nom} suivi, lecture : " + ", puis ".join(morceaux)
 
 
 # ------------------------------------------------- expression : resume et interpretation a la lecture
@@ -509,6 +672,10 @@ def resume_expression(a):
     """Liste de phrases (francais) decrivant les nuances, le phrase, les articulations... relevees dans la partition."""
     e = a.get("expression") or {}
     out = []
+    if a.get("sauts"):
+        out.append("Structure : " + a["sauts"])
+    if a.get("graces"):
+        out.append(f"Petites notes d'agrément : {len(a['graces'])}, jouées juste avant le temps")
 
     def mes(ts, n=6):
         ms = sorted({_num_mesure(a, t) for t in ts})
@@ -532,7 +699,9 @@ def resume_expression(a):
     if e.get("doigt"):
         out.append(f"Doigtés : {len(e['doigt'])} note(s) annotée(s)")
     if e.get("texte"):
-        out.append("Indications : " + " ; ".join(f"« {tx} » (mes. {_num_mesure(a, t)})" for t, tx in e["texte"][:8]))
+        txts = [(t, tx) for t, tx in e["texte"] if not re.match(r"(?i)\s*(to coda|d\.?\s?[cs]\b|fine|coda|segno|da capo|dal segno)", tx)]
+        if txts:
+            out.append("Indications : " + " ; ".join(f"« {tx} » (mes. {_num_mesure(a, t)})" for t, tx in txts[:8]))
     return out
 
 
@@ -662,7 +831,17 @@ def appliquer_expression(a, instrument="Piano", base=None):
             x[1] = max(0.05, fin_x - x[0])
         barres = [float(warp(b)) for b in barres]
         accords = [(float(warp(t)), sy) for t, sy in accords]
+    gr = []
+    for g in a.get("graces") or []:
+        d0, du0, h0, v0 = g[0], g[1], g[2], g[3]
+        v1 = v0 * (niveau(d0) / 0.8 if a_dyn else 1.0)
+        if warp is not None:
+            f0 = float(warp(d0))
+            du0 = max(0.03, float(warp(d0 + du0)) - f0)
+            d0 = f0
+        gr.append((d0, du0, h0, float(min(1.0, max(0.1, v1)))))
     out = dict(a)
+    out["graces"] = gr
     out["events"] = [tuple(x) for x in sorted(evs, key=lambda x: (x[0], x[2]))]
     out["barres"], out["accords"] = barres, accords
     if a_dyn:
@@ -1422,6 +1601,7 @@ def rendre(analyse, instrument, tempo=None, transposition=0, accords=True, batte
         events = [e for e in events if e[0] < limite]
         fin_beats = limite
         avert.append(f"Partition tronquée à {MAX_SECONDES // 60} minutes.")
+    graces = [g for g in (analyse.get("graces") or []) if g[0] < fin_beats]
     total = int((fin_beats * spb + 2.5) * SR)
     tampon = np.zeros(total, dtype=np.float64)
     couches = {"melodie": [], "accords": [], "basse": [], "batterie": []}
@@ -1434,7 +1614,7 @@ def rendre(analyse, instrument, tempo=None, transposition=0, accords=True, batte
         tampon[a:b] += y[:b - a]
 
     # melodie
-    for (d, du, h, v) in events:
+    for (d, du, h, v) in list(events) + graces:
         hh = int(h) + int(transposition)
         if instrument != "Batterie":
             hh = max(0, min(127, _replier(hh, instrument) + 12 * int(octave)))
@@ -2041,6 +2221,8 @@ Règles :
 Réponds avec : 1) le code ABC seul dans un bloc ```abc ... ```, 2) puis 2 à 4 lignes en français : tonalité/mesure/tempo détectés et les passages incertains (numéro de mesure)."""
 
 CONSIGNES_EXPRESSION = """- Transcris AUSSI tous les signes d'expression imprimés, avec les décorations ABC : nuances !ppp! !pp! !p! !mp! !mf! !f! !ff! !fff! !sfz! ; soufflets !crescendo(! … !crescendo)! et !diminuendo(! … !diminuendo)! ; liaisons de phrasé et d'articulation avec des parenthèses ( ) autour des notes liées (à ne pas confondre avec la liaison de prolongation « - » entre deux notes identiques) ; staccato « . » devant la note, !accent!, !tenuto!, !fermata! ; respirations !breath! ; doigtés !1! à !5! devant la note ; pédale !ped! à l'enfoncement et !ped-up! au relâchement ; ornements !trill! !mordent! !turn! ; indications écrites (dolce, cantabile, rit., a tempo, rubato, accel...) en annotation au-dessus de la portée avec le préfixe ^ : "^rit." "^a tempo" "^rubato" "^dolce".
+- Structure : reprises |: :|, 1re et 2e fins avec [1 et [2 (ex. « :|[2 »), signes !segno! !coda! !fine!, et sauts !D.S.! !D.C! ou annotations "^D.S. al Coda", "^D.C. al Fine", "^To Coda". Transcris la partition UNE SEULE FOIS, telle qu'imprimée, sans dérouler les sauts : le programme les suit.
+- Petites notes d'agrément (appoggiatures, acciaccatures, notes de passage rapides écrites en petit) : entre accolades juste avant la note principale, ex. {B}c2 ou {/d}c2 ; elles ne comptent pas dans la durée de la mesure.
 - Ces signes ne changent jamais la durée d'une mesure. N'invente aucun signe : n'écris que ceux qui figurent sur la partition.
 """
 PROMPT_IMAGE = PROMPT_IMAGE.replace("Réponds avec : 1)", CONSIGNES_EXPRESSION + "Réponds avec : 1)")
@@ -3816,11 +3998,12 @@ def atelier_partition(client, modele, mode="complet"):
         transpo = st.slider("Transposition (demi-tons)", -12, 12, 0, key="part_transpo")
     reglages = dict(timbre=None, octave=0, accords=False, style_acc="Plaqués", instr_acc=None, timbre_acc=None, octave_acc=0,
                     basse=True, source_accords="partition", grille="", repeter_grille=True, batterie=False, kit="Rock")
-    exprs = list(resume_expression(analyse)) if _a_expression(analyse) else []
+    exprs = list(resume_expression(analyse))
     if exprs:
-        reglages["expressif"] = st.checkbox("🎼 Jouer avec les nuances, le phrasé et les ralentis écrits dans la partition", True, key="part_expressif",
-                                            help="Nuances et soufflets, liaisons, staccato, accents, respirations, points d'orgue, rit./accel., pédale (piano). "
-                                                 "Doigtés, rubato et ornements sont notés mais pas joués. La batterie automatique reste régulière.")
+        if _a_expression(analyse):
+            reglages["expressif"] = st.checkbox("🎼 Jouer avec les nuances, le phrasé et les ralentis écrits dans la partition", True, key="part_expressif",
+                                                help="Nuances et soufflets, liaisons, staccato, accents, respirations, points d'orgue, rit./accel., pédale (piano). "
+                                                     "Doigtés, rubato et ornements (trilles…) sont notés mais pas joués. La batterie automatique reste régulière.")
         with st.expander("Signes d'expression relevés"):
             for l_ in exprs:
                 st.markdown(f"- {l_}")
