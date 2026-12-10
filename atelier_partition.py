@@ -80,6 +80,9 @@ def _fraction_longueur(s, i):
     return Fraction(n, max(d, 1)), i
 
 
+NIVEAUX_DYN = {"ppp": 0.25, "pp": 0.38, "p": 0.52, "mp": 0.66, "mf": 0.8, "f": 0.93, "ff": 1.02, "fff": 1.1, "sfz": 0.95, "fp": 0.52}
+
+
 def lire_abc(abc):
     """Analyse un texte ABC. Retourne un dict: events, accords, tempo, meter, barres, avertissements..."""
     avert = []
@@ -103,6 +106,61 @@ def lire_abc(abc):
     facteur_suivant = 1.0
     derniere = None    # (indices des evenements, duree)
     rep_debut = (0, 0.0, 0)  # index event, temps, index accord
+    expr = {"dyn": [], "hairpin": [], "art": [], "slur": [], "doigt": [], "souffle": [], "pedale": [], "texte": []}
+    en_attente = []                      # signes a poser sur la prochaine note (staccato, accent, doigte...)
+    ouvert = {"hairpin": None, "pedale": None, "liaisons": []}
+    debut_derniere = [0.0]
+
+    def _decoration(nom):
+        if nom in NIVEAUX_DYN:
+            expr["dyn"].append((t, nom))
+            if nom == "sfz":
+                en_attente.append("acc")
+        elif nom in ("crescendo(", "<("):
+            ouvert["hairpin"] = (t, "cresc")
+        elif nom in ("diminuendo(", "decrescendo(", ">("):
+            ouvert["hairpin"] = (t, "dim")
+        elif nom in ("crescendo)", "<)", "diminuendo)", "decrescendo)", ">)"):
+            if ouvert["hairpin"]:
+                expr["hairpin"].append((ouvert["hairpin"][0], t, ouvert["hairpin"][1]))
+                ouvert["hairpin"] = None
+        elif nom in ("accent", ">", "emphasis"):
+            en_attente.append("acc")
+        elif nom == "tenuto":
+            en_attente.append("ten")
+        elif nom in ("staccato", "."):
+            en_attente.append("stac")
+        elif nom in ("fermata", "invertedfermata"):
+            en_attente.append("ferm")
+        elif nom == "breath":
+            expr["souffle"].append(t)
+        elif nom == "ped":
+            ouvert["pedale"] = t
+        elif nom in ("ped-up", "ped-end"):
+            if ouvert["pedale"] is not None:
+                expr["pedale"].append((ouvert["pedale"], t))
+                ouvert["pedale"] = None
+        elif nom in ("1", "2", "3", "4", "5"):
+            en_attente.append(("doigt", int(nom)))
+        elif nom in ("trill", "tr", "mordent", "lowermordent", "uppermordent", "pralltriller", "turn", "roll", "arpeggio"):
+            en_attente.append("orn")
+
+    def _poser_en_attente(t_on, hs):
+        debut_derniere[0] = t_on
+        for k in en_attente:
+            if isinstance(k, tuple):
+                expr["doigt"].append((t_on, max(hs) if hs else 0, k[1]))
+            else:
+                expr["art"].append((t_on, max(hs) if hs else 0, k))
+        en_attente.clear()
+
+    def _dupliquer_expr(ta, tb, d):
+        """Une reprise rejoue aussi les signes d'expression de la section repetee."""
+        for cle in ("dyn", "art", "doigt", "texte"):
+            expr[cle] += [(e[0] + d,) + tuple(e[1:]) for e in expr[cle] if ta - 1e-9 <= e[0] < tb - 1e-9]
+        expr["souffle"] += [x + d for x in expr["souffle"] if ta - 1e-9 <= x < tb - 1e-9]
+        for cle in ("hairpin", "slur", "pedale"):
+            expr[cle] += [(e[0] + d, e[1] + d) + tuple(e[2:]) for e in expr[cle] if ta - 1e-9 <= e[0] < tb - 1e-9]
 
     def longueur_defaut():
         return L if L is not None else (Fraction(1, 16) if meter[0] / meter[1] < 0.75 else Fraction(1, 8))
@@ -183,10 +241,14 @@ def lire_abc(abc):
                 sym = s[i + 1:j].strip()
                 if sym and sym[0] in "ABCDEFG":
                     accords.append((t, sym))
+                elif sym and sym[0] in "^_<>@" and sym[1:].strip():
+                    expr["texte"].append((t, sym[1:].strip()))
                 i = j + 1
                 continue
             if c == "!" or c == "+":
                 j = s.find(c, i + 1)
+                if j > 0:
+                    _decoration(s[i + 1:j].strip().lower())
                 i = j + 1 if j > 0 else i + 1
                 continue
             if c == "{":
@@ -201,7 +263,24 @@ def lire_abc(abc):
                 tuplet = [r, q / p_]
                 i += len(m.group(0))
                 continue
-            if c in "():.~HLMOPSTuv\\" and s[i:i + 2] != ":|":
+            if c == "(":
+                ouvert["liaisons"].append(t)
+                i += 1
+                continue
+            if c == ")":
+                if ouvert["liaisons"]:
+                    expr["slur"].append((ouvert["liaisons"].pop(), debut_derniere[0]))
+                i += 1
+                continue
+            if c == ".":
+                en_attente.append("stac")
+                i += 1
+                continue
+            if c == "H":
+                en_attente.append("ferm")
+                i += 1
+                continue
+            if c in ":~LMOPSTuv\\" and s[i:i + 2] != ":|":
                 i += 1
                 continue
             if i >= n:
@@ -219,6 +298,7 @@ def lire_abc(abc):
                             barres.append(t)
                         for bt in [x for x in barres if ta + 1e-9 < x <= t + 1e-9]:
                             barres.append(bt + d)
+                        _dupliquer_expr(ta, t, d)
                         for e in copie:
                             events.append([e[0] + d, e[1], e[2], e[3]])
                         for (tt, sy) in copie_ac:
@@ -303,6 +383,7 @@ def lire_abc(abc):
                         ties[h] = ix
                     i += 1
                 derniere = (idx, dur)
+                _poser_en_attente(t - dur, hauts)
                 continue
             if c in "^_=" or c in "ABCDEFGabcdefgzZxX":
                 acc = ""
@@ -335,6 +416,7 @@ def lire_abc(abc):
                     t += dur
                     derniere = ([], dur)
                     ties = {}
+                    en_attente.clear()
                 else:
                     h = hauteur(acc, ch.upper(), od, ch.islower())
                     if h in ties:
@@ -348,6 +430,7 @@ def lire_abc(abc):
                         ties[h] = ix
                         i += 1
                     derniere = ([ix], dur)
+                    _poser_en_attente(t - dur, [h])
                 # rythme pointe
                 while i < n and s[i] == " ":
                     j = i
@@ -374,6 +457,12 @@ def lire_abc(abc):
 
     if t - barres[-1] > 1e-9:
         barres.append(t)
+    if ouvert["pedale"] is not None:
+        expr["pedale"].append((ouvert["pedale"], t))
+    if ouvert["hairpin"]:
+        expr["hairpin"].append((ouvert["hairpin"][0], t, ouvert["hairpin"][1]))
+    for cle in expr:
+        expr[cle] = sorted(expr[cle], key=lambda e: e[0] if isinstance(e, tuple) else e)
 
     # verification des mesures
     longueur_mesure = meter[0] * 4 / meter[1]
@@ -401,8 +490,186 @@ def lire_abc(abc):
         "accords": sorted(accords), "tempo": tempo or 100.0, "tempo_indique": tempo is not None,
         "meter": meter, "cle": cle_txt, "barres": barres,
         "mesure_beats": longueur_mesure, "mesures_suspectes": problemes,
-        "avertissements": avert,
+        "avertissements": avert, "expression": expr,
     }
+
+
+# ------------------------------------------------- expression : resume et interpretation a la lecture
+
+def _a_expression(a):
+    e = (a or {}).get("expression") or {}
+    return any(e.get(k) for k in ("dyn", "hairpin", "art", "slur", "souffle", "pedale", "texte"))
+
+
+def _num_mesure(a, t):
+    return sum(1 for b in (a.get("barres") or [0.0]) if b <= t + 1e-6)
+
+
+def resume_expression(a):
+    """Liste de phrases (francais) decrivant les nuances, le phrase, les articulations... relevees dans la partition."""
+    e = a.get("expression") or {}
+    out = []
+
+    def mes(ts, n=6):
+        ms = sorted({_num_mesure(a, t) for t in ts})
+        return ", ".join(str(m) for m in ms[:n]) + ("…" if len(ms) > n else "")
+    if e.get("dyn"):
+        out.append("Nuances : " + ", ".join(f"{nom} (mes. {_num_mesure(a, t)})" for t, nom in e["dyn"][:8]) + ("…" if len(e["dyn"]) > 8 else ""))
+    if e.get("hairpin"):
+        nc = sum(1 for h in e["hairpin"] if h[2] == "cresc")
+        out.append(f"Soufflets : {nc} crescendo, {len(e['hairpin']) - nc} diminuendo (mes. {mes([h[0] for h in e['hairpin']])})")
+    if e.get("slur"):
+        out.append(f"Liaisons de phrasé : {len(e['slur'])} (mes. {mes([x[0] for x in e['slur']])})")
+    art = e.get("art") or []
+    noms = {"stac": "staccato", "acc": "accent", "ten": "tenuto", "ferm": "point d'orgue", "orn": "ornement"}
+    parts = [f"{noms[k]} ×{sum(1 for x in art if x[2] == k)}" for k in noms if any(x[2] == k for x in art)]
+    if parts:
+        out.append("Articulations : " + ", ".join(parts))
+    if e.get("souffle"):
+        out.append(f"Respirations : {len(e['souffle'])} (mes. {mes(e['souffle'])})")
+    if e.get("pedale"):
+        out.append(f"Pédale : {len(e['pedale'])} passage(s) (mes. {mes([x[0] for x in e['pedale']])})")
+    if e.get("doigt"):
+        out.append(f"Doigtés : {len(e['doigt'])} note(s) annotée(s)")
+    if e.get("texte"):
+        out.append("Indications : " + " ; ".join(f"« {tx} » (mes. {_num_mesure(a, t)})" for t, tx in e["texte"][:8]))
+    return out
+
+
+def _fonction_niveau(e):
+    """Niveau sonore (0 a ~1) a chaque instant : nuances ecrites, soufflets interpoles. 0.8 = mezzo-forte par defaut."""
+    explicites = sorted((t, NIVEAUX_DYN[n]) for t, n in e.get("dyn", []) if n in NIVEAUX_DYN and n != "sfz")
+    cibles = []
+    for (t0, t1, k) in sorted(e.get("hairpin", [])):
+        L0 = 0.8
+        for t_, l_ in explicites:
+            if t_ <= t0 + 1e-9:
+                L0 = l_
+        suiv = [l_ for t_, l_ in explicites if t_ >= t1 - 1e-6]
+        L1 = suiv[0] if suiv else (min(L0 + 0.25, 1.05) if k == "cresc" else max(L0 - 0.25, 0.25))
+        cibles.append((t0, t1, L0, L1))
+
+    def niveau(x):
+        L = 0.8
+        for t_, l_ in explicites:
+            if t_ <= x + 1e-9:
+                L = l_
+        for (t0, t1, L0, L1) in cibles:
+            if t0 - 1e-9 <= x <= t1 + 1e-9:
+                return L0 + (L1 - L0) * (x - t0) / max(t1 - t0, 1e-6)
+            if x > t1 and not any(t0 < t_ <= x + 1e-9 for t_, _ in explicites):
+                L = L1
+        return L
+    return niveau
+
+
+_RE_RIT = re.compile(r"\b(rit|ritard|rall|rallent|allarg|ral\.)", re.I)
+_RE_ACC = re.compile(r"\baccel", re.I)
+_RE_TEMPO = re.compile(r"a tempo|à tempo|tempo primo|tempo i\b", re.I)
+PAS_CARTE = 24      # pas de la carte du tempo : 1/24 de temps
+
+
+def _carte_tempo(a):
+    """Fonction temps_ecrit -> temps_joue qui ralentit les « rit. » (jusqu'a 60 % du tempo), accelere les « accel. »
+    et allonge les points d'orgue (x1,8). None si la partition n'a rien de tel."""
+    e = a.get("expression") or {}
+    events = a.get("events") or []
+    if not events:
+        return None
+    fin = max(x[0] + x[1] for x in events)
+    mb = a.get("mesure_beats") or 4.0
+    marques = []
+    for t, tx in e.get("texte", []):
+        if _RE_TEMPO.search(tx):
+            marques.append((t, "reset"))
+        elif _RE_RIT.search(tx):
+            marques.append((t, "rit"))
+        elif _RE_ACC.search(tx):
+            marques.append((t, "acc"))
+    marques.sort()
+    fermatas = []
+    for (t, h, k) in e.get("art", []):
+        if k == "ferm":
+            du = max([x[1] for x in events if abs(x[0] - t) < 1e-3] or [1.0])
+            fermatas.append((t, t + du))
+    if not any(k != "reset" for _, k in marques) and not fermatas:
+        return None
+    n = int((fin + 8) * PAS_CARTE)
+    xs = np.arange(n + 1) / PAS_CARTE
+    m = np.ones(n + 1)
+    for idx, (t, k) in enumerate(marques):
+        if k == "reset":
+            continue
+        fin_reg = next((t2 for t2, _ in marques[idx + 1:] if t2 > t), min(fin, t + 2 * mb))
+        fin_reg = min(fin_reg, fin + 2)
+        cible = 0.6 if k == "rit" else 1.3
+        zone = (xs >= t) & (xs < fin_reg)
+        if zone.any():
+            m[zone] = 1 + (cible - 1) * (xs[zone] - t) / max(fin_reg - t, 1e-6)
+    sigma = 1.0 / m
+    for (f0, f1) in fermatas:
+        sigma[(xs >= f0) & (xs < f1)] *= 1.8
+    cum = np.concatenate([[0.0], np.cumsum(sigma[:-1] / PAS_CARTE)])
+
+    def warp(x):
+        x = np.asarray(x, dtype=float)
+        return np.where(x <= xs[-1], np.interp(x, xs, cum), cum[-1] + (x - xs[-1]))
+    warp.inverse = lambda y: np.interp(np.asarray(y, dtype=float), cum, xs)
+    return warp
+
+
+def appliquer_expression(a, instrument="Piano", base=None):
+    """Copie de la partition ou les signes d'expression sont interpretes : nuances et soufflets (velocite), accents,
+    staccato / tenuto, liaisons (legato), respirations, pedale (piano), points d'orgue et ralentis (temps deformes).
+    `base` : analyse principale, dont une 2e voix reprend les nuances, la pedale et le tempo. Non joues : doigtes, rubato, ornements."""
+    if not _a_expression(a) and not (base is not None and _a_expression(base)):
+        return a
+    e = a.get("expression") or {}
+    eb = (base or a).get("expression") or {}
+    src_dyn = e if (e.get("dyn") or e.get("hairpin")) else eb
+    niveau = _fonction_niveau(src_dyn)
+    a_dyn = bool(src_dyn.get("dyn") or src_dyn.get("hairpin"))
+    warp = _carte_tempo(base if base is not None else a)
+    art = {}
+    for (t, h, k) in e.get("art", []):
+        art.setdefault(round(t, 3), set()).add(k)
+    liaisons = e.get("slur", [])
+    pedales = (e.get("pedale") or eb.get("pedale") or []) if instrument == "Piano" else []
+    souffles = e.get("souffle", [])
+    evs = []
+    for (d, du, h, v) in a["events"]:
+        k = art.get(round(d, 3), set())
+        v2 = v * (niveau(d) / 0.8 if a_dyn else 1.0)
+        if "acc" in k:
+            v2 *= 1.25
+        du2 = du
+        if "stac" in k:
+            du2 = du * 0.45
+        elif any(l0 - 1e-6 <= d < l1 - 1e-6 for (l0, l1) in liaisons):
+            du2 = du * 1.04
+        if any(abs((d + du) - b) < 0.03 for b in souffles) and du > 0.12:
+            du2 = du - min(0.25, 0.35 * du)
+        for (p0, p1) in pedales:
+            if p0 - 1e-9 <= d < p1 - 1e-9:
+                du2 = max(du2, min(p1 - d, du + 4.0))
+        evs.append([d, du2, h, float(min(1.15, max(0.12, v2)))])
+    barres = list(a.get("barres") or [])
+    accords = list(a.get("accords") or [])
+    if warp is not None:
+        for x in evs:
+            fin_x = float(warp(x[0] + x[1]))
+            x[0] = float(warp(x[0]))
+            x[1] = max(0.05, fin_x - x[0])
+        barres = [float(warp(b)) for b in barres]
+        accords = [(float(warp(t)), sy) for t, sy in accords]
+    out = dict(a)
+    out["events"] = [tuple(x) for x in sorted(evs, key=lambda x: (x[0], x[2]))]
+    out["barres"], out["accords"] = barres, accords
+    if a_dyn:
+        inv = warp.inverse if warp is not None else (lambda y: y)
+        out["_gain"] = lambda t: float(min(1.4, max(0.4, niveau(float(inv(t))) / 0.8)))
+    out["_carte"] = warp
+    return out
 
 
 # ------------------------------------------------- texte lettres / solfege
@@ -1135,9 +1402,13 @@ def _pattern_batterie(beats_total, mesure_beats, kit="Rock"):
 
 def rendre(analyse, instrument, tempo=None, transposition=0, accords=True, batterie=False, reverb=True,
            timbre=None, octave=0, style_acc="Plaqués", instr_acc=None, timbre_acc=None, octave_acc=0,
-           basse=True, source_accords="partition", grille="", repeter_grille=True, kit="Rock"):
-    """Fabrique l'audio. Retourne (signal float32 mono, couches_midi, avertissements, tempo)."""
+           basse=True, source_accords="partition", grille="", repeter_grille=True, kit="Rock", expressif=False):
+    """Fabrique l'audio. Retourne (signal float32 mono, couches_midi, avertissements, tempo).
+    expressif=True : joue les nuances, le phrase et les ralentis ecrits dans la partition (voir appliquer_expression)."""
     avert = []
+    if expressif:
+        analyse = appliquer_expression(analyse, instrument)
+    gain = analyse.get("_gain") or (lambda t: 1.0)
     tempo = float(tempo or analyse["tempo"])
     spb = 60.0 / tempo
     events = analyse["events"]
@@ -1197,11 +1468,11 @@ def rendre(analyse, instrument, tempo=None, transposition=0, accords=True, batte
             du_s = max(0.1, du_b * spb)
             if isinstance(mode, tuple) and mode[0] == "arp":
                 hh = cycle[mode[1] % len(cycle)]
-                poser(_synth_note(ia, hh, du_s, 0.34, ta), t * spb)
+                poser(_synth_note(ia, hh, du_s, 0.34 * gain(t), ta), t * spb)
                 couches["accords"].append((t, du_b, hh, 0.38))
                 continue
             montant = not (isinstance(mode, tuple) and mode[0] == "strum" and mode[1] % 2 == 1)
-            vel = 0.22 if (isinstance(mode, tuple) and mode[1] % 2 == 1) else 0.3
+            vel = (0.22 if (isinstance(mode, tuple) and mode[1] % 2 == 1) else 0.3) * gain(t)
             ordre = hauts if montant else hauts[::-1]
             for k, hh in enumerate(ordre):
                 dec = k * (0.012 if ia == "Guitare" or isinstance(mode, tuple) else 0.0)
@@ -1213,7 +1484,7 @@ def rendre(analyse, instrument, tempo=None, transposition=0, accords=True, batte
                 dans_mesure = tt - np.floor(tt / mb + 1e-9) * mb
                 if dans_mesure < 1e-6 or (abs(mb - 4) < 1e-6 and abs(dans_mesure - 2) < 1e-6):
                     lb = min(1.8, d0 + dd - tt)
-                    poser(synth_basse(basse_h, lb * spb, 0.55, "Doigts"), tt * spb)
+                    poser(synth_basse(basse_h, lb * spb, 0.55 * gain(tt), "Doigts"), tt * spb)
                     couches["basse"].append((tt, lb, basse_h, 0.6))
                 tt += 1.0
 
@@ -1249,11 +1520,17 @@ def rendre(analyse, instrument, tempo=None, transposition=0, accords=True, batte
 
 
 def rendre_multi(analyse, instrument, analyse2=None, instr2=None, timbre2=None, vol2=0.8, **kw):
-    """Comme rendre(), avec en plus une 2e voix (autre partition, autre instrument) melangee a la premiere."""
+    """Comme rendre(), avec en plus une 2e voix (autre partition, autre instrument) melangee a la premiere.
+    Avec expressif=True, la 2e voix suit le tempo, les nuances et la pedale de la 1re."""
+    expressif = bool(kw.pop("expressif", False))
+    base = analyse
+    if expressif:
+        analyse = appliquer_expression(analyse, instrument)
     y, midi, avert, tempo = rendre(analyse, instrument, **kw)
     if analyse2 is None or not analyse2.get("events") or instr2 not in INSTRUMENTS:
         return y, midi, avert, tempo
-    # le 1er rendu est normalise : on refait la 2e voix sur la meme base de tempo et de transposition
+    if expressif:
+        analyse2 = appliquer_expression(analyse2, instr2, base=base)
     y2, midi2, avert2, _ = rendre(analyse2, instr2, tempo=tempo, transposition=kw.get("transposition", 0), accords=False, basse=False,
                                   batterie=False, reverb=kw.get("reverb", True), timbre=timbre2, octave=0)
     n = max(len(y), len(y2))
@@ -1763,6 +2040,11 @@ Règles :
 - Si un passage est illisible, fais ton meilleur choix de musicien et signale-le.
 Réponds avec : 1) le code ABC seul dans un bloc ```abc ... ```, 2) puis 2 à 4 lignes en français : tonalité/mesure/tempo détectés et les passages incertains (numéro de mesure)."""
 
+CONSIGNES_EXPRESSION = """- Transcris AUSSI tous les signes d'expression imprimés, avec les décorations ABC : nuances !ppp! !pp! !p! !mp! !mf! !f! !ff! !fff! !sfz! ; soufflets !crescendo(! … !crescendo)! et !diminuendo(! … !diminuendo)! ; liaisons de phrasé et d'articulation avec des parenthèses ( ) autour des notes liées (à ne pas confondre avec la liaison de prolongation « - » entre deux notes identiques) ; staccato « . » devant la note, !accent!, !tenuto!, !fermata! ; respirations !breath! ; doigtés !1! à !5! devant la note ; pédale !ped! à l'enfoncement et !ped-up! au relâchement ; ornements !trill! !mordent! !turn! ; indications écrites (dolce, cantabile, rit., a tempo, rubato, accel...) en annotation au-dessus de la portée avec le préfixe ^ : "^rit." "^a tempo" "^rubato" "^dolce".
+- Ces signes ne changent jamais la durée d'une mesure. N'invente aucun signe : n'écris que ceux qui figurent sur la partition.
+"""
+PROMPT_IMAGE = PROMPT_IMAGE.replace("Réponds avec : 1)", CONSIGNES_EXPRESSION + "Réponds avec : 1)")
+
 PROMPT_TEXTE = """Tu es un copiste musical expert. Convertis la description suivante en notation ABC (norme 2.1), une seule voix, avec X:1, T:, M:, L:, Q:, K:.
 L'utilisateur peut écrire en lettres (C D E), en solfège (do ré mi), en tablature simple, ou décrire une mélodie connue en mots.
 Chaque mesure doit avoir exactement la durée de M:. Réponds avec le code ABC seul dans un bloc ```abc ... ```, puis 1 à 3 lignes en français sur les choix que tu as faits."""
@@ -1770,6 +2052,7 @@ Chaque mesure doit avoir exactement la durée de M:. Réponds avec le code ABC s
 PROMPT_CORRIGER = """Voici une partition en ABC et la liste des mesures dont la durée ne correspond pas au chiffrage.
 Corrige UNIQUEMENT les erreurs probables (durée d'une note, silence manquant, barre de mesure), sans changer le reste.
 Réponds avec le code ABC complet dans un bloc ```abc ... ``` puis 1 à 2 lignes en français expliquant ce que tu as changé."""
+PROMPT_CORRIGER = PROMPT_CORRIGER.replace("sans changer le reste.", "sans changer le reste, et conserve tous les signes d'expression (nuances, liaisons, staccato, doigtés, pédale, annotations ^).")
 
 
 def _texte(rep):
@@ -2144,7 +2427,7 @@ def contre_chant_abc(client, modele, abc, nb_mesures, mesure, tempo, style, inst
 
 CHEMIN_BIB = "bibliotheque/fiches.json"
 CLES_ABSTRAITES = ["titre", "resume", "style_genre", "tonalite_mode", "chiffrage_tempo", "forme",
-                   "progression_accords", "rythme", "melodie", "techniques", "a_reutiliser", "a_eviter"]
+                   "progression_accords", "rythme", "melodie", "techniques", "a_reutiliser", "a_eviter", "expression"]
 N_GRAMME = 6          # longueur des enchainements d'intervalles compares
 SEUIL_COPIE = 0.25    # part d'enchainements communs a partir de laquelle on demande a Mira de reecrire
 
@@ -2421,6 +2704,9 @@ def texte_inspiration(fiches):
             [str(x) for x in _vers_lignes(f.get("a_reutiliser"))[:3] + _vers_lignes(f.get("techniques"))[:2]]))
         if f.get("rythme"):
             lignes.append(f"  rythme : {str(f['rythme'])[:200]}")
+        ex_ = _vers_lignes(f.get("expression"))[:2]
+        if ex_:
+            lignes.append("  expression : " + " ; ".join(str(x) for x in ex_))
         ev = _vers_lignes(f.get("a_eviter"))[:2]
         if ev:
             lignes.append("  à éviter : " + " ; ".join(str(x) for x in ev))
@@ -2686,7 +2972,7 @@ PROMPT_FICHE = (
     "forme (liste d'objets {section, mesures, role}), progression_accords (liste d'objets {section, accords_en_chiffres_romains}), "
     "rythme (texte : pulsation, syncopes, motifs décrits en mots), melodie (texte : contour, tessiture, intervalles typiques, motifs décrits en mots), "
     "techniques (liste de 3 à 6 techniques d'écriture observées), a_reutiliser (liste de 3 à 5 idées concrètes et transposables pour composer autrement), "
-    "a_eviter (liste de 1 à 3 pièges). Écris en français.")
+    "a_eviter (liste de 1 à 3 pièges), expression (liste : nuances, phrasé, articulations, respirations, pédale, rubato et caractère, décrits en mots avec les mesures concernées ; liste vide s'il n'y en a pas). Écris en français.")
 
 
 def _extraire_json(texte):
@@ -2723,12 +3009,13 @@ def fiche_depuis_abc(client, modele, abc, avec_lettres=True):
                                  messages=[{"role": "user", "content": contenu}])
     f = _extraire_json(_texte(rep))
     f["source_hash"] = hash_source(abc)
+    _ajouter_expression(f, abc)
     return _ajouter_lettres(f, abc) if avec_lettres else f
 
 
 PROMPT_FICHE_ABC = (" Après l'objet JSON, ajoute la transcription ABC 2.1 fidèle de la mélodie principale (une seule voix) dans un bloc ```abc ... ``` : "
                     "en-têtes X:, T:, M:, L:, Q:, K:, un symbole d'accord entre guillemets s'il est imprimé. "
-                    "Ne mets pas la transcription dans le JSON.")
+                    "Ne mets pas la transcription dans le JSON.\n" + CONSIGNES_EXPRESSION)
 
 
 def _abc_valide(abc):
@@ -2739,6 +3026,19 @@ def _abc_valide(abc):
     except Exception:
         pass
     return None
+
+
+def _ajouter_expression(fiche, abc, cle="expression_relevee"):
+    """Signes d'expression retrouves dans la transcription (calcul local)."""
+    try:
+        lignes = resume_expression(lire_abc(abc))
+    except Exception:
+        lignes = []
+    if lignes:
+        fiche[cle] = lignes
+    else:
+        fiche.pop(cle, None)
+    return fiche
 
 
 def controler_transcription(client, modele, abc, essais=2):
@@ -2773,6 +3073,7 @@ Transcris maintenant la PORTÉE DU BAS du même document (main gauche, clé de f
 - écris les hauteurs réelles avec les marques d'octave (C, C,, c...) sans utiliser « clef= » ; les notes jouées ensemble entre crochets [C,E,G,] ;
 - respecte les altérations de l'armure, les silences, les liaisons, les reprises ;
 - chaque mesure doit avoir exactement la durée du chiffrage ; vérifie mesure par mesure.
+{expression}
 S'il n'y a pas de portée du bas (mélodie seule avec des accords écrits), réponds uniquement : AUCUNE_PORTEE.
 Sinon réponds par le code ABC seul dans un bloc ```abc ... ```, puis 1 à 2 lignes en français sur les passages incertains."""
 
@@ -2784,7 +3085,7 @@ def main_gauche_depuis_fichier(client, modele, octets, nom, abc_droite):
     rep = client.messages.create(
         model=modele, max_tokens=12000,
         messages=[{"role": "user", "content": [_bloc_fichier(octets, nom),
-                                               {"type": "text", "text": PROMPT_MAIN_GAUCHE.replace("{abc}", abc_droite.strip()).replace("{nb}", str(nb))}]}])
+                                               {"type": "text", "text": PROMPT_MAIN_GAUCHE.replace("{abc}", abc_droite.strip()).replace("{nb}", str(nb)).replace("{expression}", CONSIGNES_EXPRESSION)}]}])
     texte = _texte(rep)
     if "AUCUNE_PORTEE" in texte and "```abc" not in texte:
         return None, {"absente": True}
@@ -2813,7 +3114,8 @@ def ajouter_main_gauche(client, modele, fiche, octets, nom="", avec_lettres=True
     """Ajoute a la fiche la transcription de la main gauche (si le document en a une)."""
     if not fiche.get("abc_transcrit"):
         return fiche
-    for cle in ("abc_main_gauche", "controle_main_gauche", "partition_lettres_main_gauche", "partition_solfege_main_gauche", "main_gauche_probleme"):
+    for cle in ("abc_main_gauche", "controle_main_gauche", "partition_lettres_main_gauche", "partition_solfege_main_gauche", "main_gauche_probleme",
+                "expression_relevee_main_gauche"):
         fiche.pop(cle, None)
     try:
         abc, info = main_gauche_depuis_fichier(client, modele, octets, nom, fiche["abc_transcrit"])
@@ -2822,6 +3124,7 @@ def ajouter_main_gauche(client, modele, fiche, octets, nom="", avec_lettres=True
         return fiche
     if abc:
         fiche["abc_main_gauche"], fiche["controle_main_gauche"] = abc, info
+        _ajouter_expression(fiche, abc, "expression_relevee_main_gauche")
         if avec_lettres:
             _ajouter_lettres_gauche(fiche, abc)
     elif info.get("absente"):
@@ -2855,6 +3158,7 @@ def fiche_depuis_fichier(client, modele, octets, nom="", avec_lettres=True, repl
     if abc:
         abc, f["controle_transcription"] = controler_transcription(client, modele, abc)
         f["abc_transcrit"] = abc
+        _ajouter_expression(f, abc)
         if avec_lettres:
             _ajouter_lettres(f, abc)
     else:
@@ -2886,7 +3190,7 @@ def afficher_fiche(st, f):
         if f.get(cle):
             st.markdown(f"**{lib} :** " + " ".join(_vers_lignes(f[cle])))
     for cle, lib in [("forme", "Forme"), ("progression_accords", "Progression d'accords"), ("techniques", "Techniques d'écriture"),
-                     ("a_reutiliser", "Idées à réutiliser"), ("a_eviter", "À éviter")]:
+                     ("expression", "Expression (nuances, phrasé, articulation…)"), ("a_reutiliser", "Idées à réutiliser"), ("a_eviter", "À éviter")]:
         lignes = _vers_lignes(f.get(cle))
         if lignes:
             st.markdown(f"**{lib}**\n" + "\n".join(f"- {l}" for l in lignes))
@@ -2900,6 +3204,13 @@ def afficher_fiche(st, f):
         else:
             bilan += "Toutes les mesures ont la bonne durée. "
         st.markdown(bilan + "Comparez le nombre de mesures avec votre partition : si des mesures manquent, relancez avec « Lecture plus précise (Opus) » dans l'onglet Photo.")
+    if f.get("expression_relevee"):
+        st.markdown("**Expression relevée dans la partition** (nuances, phrasé, articulations…)\n" + "\n".join(f"- {l}" for l in f["expression_relevee"])
+                    + "\n\n*Jouées à l'écoute : nuances, soufflets, liaisons, staccato/accents, respirations, points d'orgue, ralentis, pédale (piano). "
+                      "Notées mais non jouées : doigtés, rubato, ornements.*")
+    elif f.get("abc_transcrit"):
+        st.caption("Aucun signe d'expression (nuances, liaisons, doigtés…) n'a été relevé dans cette transcription. "
+                   "S'il y en a sur votre partition, relancez avec « Lecture plus précise (Opus) ».")
     if f.get("partition_lettres"):
         st.markdown("**Partition en lettres** (une seule note à la fois : la plus haute des accords ; do = C, ré = D, mi = E, fa = F, sol = G, la = A, si = B ; `:2` = 2 temps, `r` = silence)")
         st.code(f["partition_lettres"], language=None)
@@ -2924,6 +3235,8 @@ def afficher_fiche(st, f):
             st.code(f["partition_lettres_main_gauche"], language=None)
             st.markdown("**Main gauche en solfège**")
             st.code(f["partition_solfege_main_gauche"], language=None)
+        if f.get("expression_relevee_main_gauche"):
+            st.markdown("**Expression (main gauche)**\n" + "\n".join(f"- {l}" for l in f["expression_relevee_main_gauche"]))
         st.markdown("**Main gauche (ABC)**")
         st.code(f["abc_main_gauche"], language=None)
     if f.get("main_gauche_probleme"):
@@ -3503,6 +3816,14 @@ def atelier_partition(client, modele, mode="complet"):
         transpo = st.slider("Transposition (demi-tons)", -12, 12, 0, key="part_transpo")
     reglages = dict(timbre=None, octave=0, accords=False, style_acc="Plaqués", instr_acc=None, timbre_acc=None, octave_acc=0,
                     basse=True, source_accords="partition", grille="", repeter_grille=True, batterie=False, kit="Rock")
+    exprs = list(resume_expression(analyse)) if _a_expression(analyse) else []
+    if exprs:
+        reglages["expressif"] = st.checkbox("🎼 Jouer avec les nuances, le phrasé et les ralentis écrits dans la partition", True, key="part_expressif",
+                                            help="Nuances et soufflets, liaisons, staccato, accents, respirations, points d'orgue, rit./accel., pédale (piano). "
+                                                 "Doigtés, rubato et ornements sont notés mais pas joués. La batterie automatique reste régulière.")
+        with st.expander("Signes d'expression relevés"):
+            for l_ in exprs:
+                st.markdown(f"- {l_}")
     with st.expander("🎛️ Variations du son : timbre, grave/aigu, accords, batterie", expanded=True):
         etiquette = "Kit de batterie" if instrument == "Batterie" else f"Timbre ({instrument.lower()})"
         reglages["timbre"] = st.selectbox(etiquette, TIMBRES[instrument], key=f"part_timbre_{instrument}")
