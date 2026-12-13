@@ -1,3 +1,4 @@
 ffmpeg
 fluidsynth
 fluid-soundfont-gm
+musescore-general-soundfont-small
