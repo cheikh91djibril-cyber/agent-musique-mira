@@ -1,0 +1,3506 @@
+"""Chanson complète de Miley : plan (sections), une voix par instrument, assemblage, écoute, apprentissage.
+
+Ce module s'appuie sur atelier_partition.py (lecture ABC, synthèse, bibliothèque). Il est chargé seulement quand on ouvre
+l'onglet « Chanson complète » de Miley.
+
+Principe : on compose UNE FOIS la matière de chaque section (intro, couplet, refrain, pont…) pour chaque instrument, puis on assemble
+la chanson dans l'ordre voulu (couplet, refrain, couplet, refrain, pont, refrain…). Ça limite le nombre d'appels à Claude et garantit que
+le refrain revient à l'identique.
+"""
+import hashlib
+from collections import Counter
+import json
+import os
+import re
+import time
+
+import numpy as np
+
+import atelier_partition as ap
+
+MAX_MESURES = 150           # longueur maximale de la chanson assemblée (en mesures : environ 4 minutes à 140 BPM en 4/4)
+MAX_UNIQUES = 48            # matière musicale distincte maximale (en mesures)
+MAX_VOIX = 10
+ROLES = ("mélodie", "contre-chant", "harmonie", "ostinato", "nappe", "basse")
+# Instruments supplémentaires : joués avec leur vrai son par la SoundFont (programme General MIDI) ; sans SoundFont, la synthèse interne
+# utilise l'instrument le plus proche (repli) : le rendu est alors approximatif.
+GM_PLUS = {
+    "Orgue": ({"Hammond": 16, "Église": 19}, "Piano", "Orgue"),
+    "Accordéon": ({"Accordéon": 21}, "Cordes (nappe)", "Chaudes"),
+    "Clarinette": ({"Clarinette": 71}, "Flûte", "Classique"),
+    "Hautbois": ({"Hautbois": 68}, "Saxophone", "Alto"),
+    "Trombone": ({"Trombone": 57}, "Trompette", "Sourdine"),
+    "Cor": ({"Cor": 60}, "Trompette", "Sourdine"),
+    "Cuivres (ensemble)": ({"Cuivres": 61}, "Trompette", "Brillante"),
+    "Violoncelle": ({"Archet": 42, "Pizzicato": 45}, "Violon", "Cordes douces"),
+    "Contrebasse": ({"Archet": 43, "Pizzicato": 32}, "Basse", "Doigts"),
+    "Vibraphone": ({"Vibraphone": 11}, "Marimba", "Vibraphone"),
+    "Synthé (nappe)": ({"Pad chaud": 89, "Pad aérien": 94}, "Cordes (nappe)", "Ensemble"),
+    "Synthé (lead)": ({"Carré": 80, "Scie": 81}, "Trompette", "Brillante"),
+    "Banjo": ({"Banjo": 105}, "Guitare", "Acier"),
+    "Ukulélé": ({"Nylon": 24}, "Guitare", "Nylon"),
+    "Steel drum": ({"Steel drum": 114}, "Marimba", "Marimba"),
+    "Cloches": ({"Cloches tubulaires": 14}, "Harpe", "Cristalline"),
+    "Boîte à musique": ({"Boîte à musique": 10, "Célesta": 8, "Glockenspiel": 9}, "Harpe", "Cristalline"),
+    "Guitare électrique": ({"Claire": 27, "Jazz": 26, "Saturée": 29, "Distorsion": 30}, "Guitare", "Acier"),
+    "Basse synthé": ({"Synthé 1": 38, "Synthé 2": 39, "Carrée": 87}, "Basse", "Doigts"),
+    "Cordes synthé": ({"Cordes synthé": 50, "Cordes synthé 2": 51}, "Cordes (nappe)", "Ensemble"),
+}
+INSTR_VOIX = [x for x in ap.INSTRUMENTS if x != "Batterie"] + list(GM_PLUS)
+
+
+def timbres_de(instr):
+    return list(GM_PLUS[instr][0]) if instr in GM_PLUS else (ap.TIMBRES.get(instr) or [None])
+
+
+def timbre_ok(instr, timbre):
+    if instr in GM_PLUS:
+        return timbre if timbre in GM_PLUS[instr][0] else next(iter(GM_PLUS[instr][0]))
+    return ap.timbre_valide(instr, timbre)
+
+
+def programme_de(instr, timbre):
+    if instr in GM_PLUS:
+        return GM_PLUS[instr][0][timbre_ok(instr, timbre)]
+    return ap._programme(instr, timbre)
+
+
+def interne(instr, timbre):
+    """(instrument, timbre) de la synthèse interne qui représente cet instrument."""
+    if instr in GM_PLUS:
+        return GM_PLUS[instr][1], GM_PLUS[instr][2]
+    return instr, ap.timbre_valide(instr, timbre)
+_FAMILLES_GM = {0: "Piano", 1: "Boîte à musique", 2: "Orgue", 3: "Guitare électrique", 4: "Basse", 5: "Violon", 6: "Cordes synthé", 7: "Trompette",
+                8: "Saxophone", 9: "Flûte", 10: "Synthé (lead)", 11: "Synthé (nappe)", 12: "Synthé (nappe)", 13: "Guitare", 14: "Steel drum", 15: "Synthé (nappe)"}
+
+
+def instrument_gm(prog):
+    """(instrument, timbre) de l'atelier qui correspond le mieux à un numéro de programme General MIDI (exact si possible, sinon par famille)."""
+    prog = int(prog) % 128
+    for instr in INSTR_VOIX:
+        for t in timbres_de(instr):
+            try:
+                if programme_de(instr, t) == prog:
+                    return instr, timbre_ok(instr, t)
+            except Exception:
+                pass
+    if 52 <= prog <= 54:
+        instr = "Chœur"
+    else:
+        instr = _FAMILLES_GM.get(prog // 8, "Piano")
+    if instr not in INSTR_VOIX:
+        instr = "Piano"
+    return instr, timbre_ok(instr, None)
+
+
+BASES = ("Piano", "Guitare")   # la mélodie centrale (la « base ») est tenue par le piano et/ou la guitare
+COULEUR = {"Violon", "Flûte", "Saxophone", "Trompette", "Chœur", "Cordes (nappe)", "Harpe", "Clarinette", "Hautbois", "Trombone", "Cor",
+           "Cuivres (ensemble)", "Violoncelle", "Accordéon", "Synthé (lead)", "Cloches", "Boîte à musique", "Cordes synthé"}   # instruments rarement présents du début à la fin
+# Mixage par instrument (SoundFont) : réverbération (CC91), chorus (CC93), brillance (CC74, 50 = neutre), de 0 à 100.
+MIX_ROLE = {"mélodie": (30, 0, 55), "contre-chant": (35, 5, 55), "harmonie": (30, 5, 50), "ostinato": (25, 0, 55), "nappe": (55, 20, 40), "basse": (8, 0, 38)}
+OCTAVES_DOUBLURE = (-12, 0, 12)
+
+
+# Réglages de départ propres à un instrument (et timbre) : adoucissent les sons bruts de la SoundFont.
+# (réverbération, chorus, brillance, attaque) 0 à 100 ; attaque 50 = neutre, plus haut = début de note plus doux. Volume : facteur appliqué au volume du rôle.
+MIX_INSTR = {
+    ("Synthé (lead)", "Scie"): (30, 25, 28, 62), ("Synthé (lead)", "Carré"): (30, 15, 32, 58),
+    ("Synthé (nappe)", None): (55, 25, 40, 70), ("Cordes synthé", None): (45, 20, 40, 68),
+    ("Guitare électrique", "Saturée"): (25, 0, 42, 50), ("Guitare électrique", "Distorsion"): (25, 0, 38, 50),
+    ("Guitare électrique", "Claire"): (30, 25, 50, 50),
+    ("Boîte à musique", None): (45, 10, 42, 50), ("Cloches", None): (50, 5, 40, 50), ("Vibraphone", None): (40, 10, 45, 50),
+    ("Violon", None): (40, 0, 48, 60), ("Violoncelle", None): (40, 0, 45, 60), ("Orgue", None): (35, 10, 42, 55),
+    ("Trompette", None): (30, 0, 45, 55), ("Cuivres (ensemble)", None): (30, 0, 45, 55), ("Basse synthé", None): (8, 0, 40, 50),
+}
+VOLUME_INSTR = {("Synthé (lead)", "Scie"): 0.7, ("Synthé (lead)", "Carré"): 0.75, ("Guitare électrique", "Saturée"): 0.75, ("Guitare électrique", "Distorsion"): 0.7,
+                ("Boîte à musique", None): 0.7, ("Cloches", None): 0.7, ("Cordes synthé", None): 0.75, ("Orgue", None): 0.75, ("Cuivres (ensemble)", None): 0.8}
+
+
+def _cle_instr(table, instrument, timbre):
+    return table.get((instrument, timbre), table.get((instrument, None)))
+
+
+def volume_instr(instrument, timbre):
+    return _cle_instr(VOLUME_INSTR, instrument, timbre) or 1.0
+
+
+def mix_defaut(role, instrument=None, timbre=None):
+    r, c, b = MIX_ROLE.get(role, (30, 0, 50))
+    out = {"reverb": r, "chorus": c, "brillance": b, "attaque": 50}
+    p = _cle_instr(MIX_INSTR, instrument, timbre) if instrument and role != "basse" else None
+    if p:
+        out = {"reverb": p[0], "chorus": p[1], "brillance": p[2], "attaque": p[3]}
+    return out
+
+
+def _entier(x, lo, hi, defaut):
+    try:
+        return int(max(lo, min(hi, round(float(x)))))
+    except Exception:
+        return defaut
+
+
+def mix_propre(m, role="mélodie", instrument=None, timbre=None):
+    """Mixage valide (réverbération, chorus, brillance, attaque entre 0 et 100) ; valeurs de départ du rôle et de l'instrument pour ce qui manque."""
+    base = mix_defaut(role, instrument, timbre)
+    if isinstance(m, dict):
+        for k in base:
+            if k in m:
+                base[k] = _entier(m[k], 0, 100, base[k])
+    return base
+
+
+def doublure_propre(d):
+    """Doublure valide {instrument, timbre, volume, octave} ou None. La doublure rejoue EXACTEMENT les notes de l'instrument avec un autre son."""
+    if not isinstance(d, dict) or d.get("instrument") not in INSTR_VOIX:
+        return None
+    oc = _entier(d.get("octave", 0), -12, 12, 0)
+    oc = min(OCTAVES_DOUBLURE, key=lambda x: abs(x - oc))
+    return {"instrument": d["instrument"], "timbre": timbre_ok(d["instrument"], d.get("timbre")), "volume": _entier(d.get("volume", 60), 0, 150, 60), "octave": oc}
+
+
+VOLUME_ROLE = {"mélodie": 1.0, "contre-chant": 0.8, "harmonie": 0.7, "ostinato": 0.7, "nappe": 0.55, "basse": 0.9}
+CONSIGNE_ROLE = {
+    "contre-chant": "un CONTRE-CHANT : il COMPLÈTE la mélodie sans la doubler. Il joue surtout dans les SILENCES et les notes longues de la mélodie (appel et réponse), "
+                    "avec peu de notes (au plus la moitié de celles de la mélodie), sur les notes des accords, et se tait quand la mélodie est dense ; "
+                    "une petite phrase de 2 à 4 notes qui revient, plutôt qu'un flot de notes.",
+    "harmonie": "une voix d'HARMONIE : tierces ou sixtes sous ou sur la mélodie, ou notes des accords en valeurs régulières ; jamais à l'unisson. "
+                "Donne-lui un VRAI RYTHME (arpège ou accords syncopés), pas des notes plaquées identiques à chaque mesure : varie la dernière mesure de chaque phrase "
+                "et un peu plus de mouvement au refrain.",
+    "ostinato": "un OSTINATO : une petite cellule rythmique et mélodique répétée (2 à 4 notes), qui suit les accords de chaque section ; la cellule reste reconnaissable "
+                "mais change de notes avec l'accord, et s'étoffe légèrement au refrain.",
+    "nappe": "une NAPPE : notes longues (une ou deux par mesure) qui tiennent les notes des accords, très peu de mouvement.",
+    "basse": "une LIGNE DE BASSE : fondamentales et quintes des accords avec un rythme porteur, TOUJOURS dans le grave : de C,, à C, (notes MIDI 36 à 48), "
+             "la note médiane autour de E,, ou G,, ; jamais au-dessus de C, ni dans le médium, même si l'instrument est un synthé lead, une guitare ou un cuivre.",
+    "mélodie": "une seconde MÉLODIE qui dialogue avec la première (appel et réponse).",
+}
+# Consignes propres à un instrument, ajoutées à celle du rôle.
+CONSIGNE_INSTR = {
+    "Boîte à musique": "Pour la boîte à musique : peu de notes (1 à 3 par mesure), aiguës, longues, qui chantent une petite phrase simple et mémorisable répondant à la mélodie dans ses silences ; "
+                       "pas de gammes ni de notes rapides sans logique.",
+    "Cloches": "Pour les cloches : notes isolées et longues sur les temps forts, comme des repères.",
+    "Guitare": "Pour la guitare : un vrai rythme de jeu (arpège régulier ou accords rythmés), des petites phrases de liaison en fin de phrase, plus présente et plus rythmée au refrain.",
+    "Guitare électrique": "Pour la guitare électrique : riffs courts et rythmés, ou accords marqués ; plus de présence au refrain, silence ou notes tenues ailleurs.",
+    "Synthé (lead)": "Pour le synthé lead : phrases courtes avec des respirations, pas de longues notes tenues dans le médium aigu (le son est dur) ; préfère des notes courtes ou moyennes.",
+    "Cordes synthé": "Pour les cordes : notes longues et liées qui soutiennent, mouvement lent, jamais au même registre que la mélodie.",
+}
+
+
+# ------------------------------------------------------------------ plan
+
+def _mesure_en_croches(mesure):
+    n, d = (int(x) for x in str(mesure).split("/"))
+    return max(1, round(8 * n / d))
+
+
+def structure_defaut(cible):
+    """(sections [(id, nom, mesures)], ordre) qui atteint à peu près `cible` mesures."""
+    if cible >= 50:
+        u = min(16, max(8, round((cible - 16) / 5 / 2) * 2))
+        return ([("A", "Intro", 4), ("B", "Couplet", u), ("C", "Refrain", u), ("D", "Pont", 8), ("E", "Outro", 4)],
+                ["A", "B", "C", "B", "C", "D", "C", "E"])
+    u = max(4, round((cible - 8) / 4 / 2) * 2)
+    return ([("A", "Intro", 4), ("B", "Couplet", u), ("C", "Refrain", u), ("E", "Outro", 4)], ["A", "B", "C", "B", "C", "E"])
+
+
+def plan_par_defaut(style, nb_voix, cible):
+    """Structure et instruments de départ, toujours utilisables."""
+    arr = ap.arrangement_par_defaut(style)
+    sections, ordre = structure_defaut(cible)
+    base = arr["instrument_melodie"] if arr["instrument_melodie"] in BASES else "Piano"
+    voix = [(base, arr["timbre_melodie"], "mélodie"),
+            ("Guitare" if base == "Piano" else "Piano", None, "harmonie"),
+            ("Basse", "Doigts", "basse"),
+            (arr["contre_chant"], None, "contre-chant")]
+    energies = {"Intro": "douce", "Couplet": "moyenne", "Refrain": "forte", "Pont": "moyenne", "Outro": "douce"}
+    plan = {
+        "titre": "Chanson de Miley", "tonalite": "Automatique",
+        "sections": [{"id": i, "nom": n, "mesures": m, "energie": energies.get(n, ""), "accords": [], "actives": []} for i, n, m in sections],
+        "ordre": ordre,
+        "voix": [{"instrument": i, "timbre": t, "role": r, "description": ""} for i, t, r in voix[:nb_voix]],
+        "explication": "Structure habituelle d'une chanson.",
+    }
+    return normaliser_presence(ajuster_duree(plan, cible))
+
+
+def plan_depuis_orchestration(bp, style, nb_voix, cible, titre_ref=""):
+    """Plan de chanson CALQUÉ sur un plan d'orchestration analysé (fiche) : mêmes sections dans le même ordre, mêmes entrées et sorties d'instruments,
+    mêmes doublures. Aucun appel à Claude : le résultat est déterministe. Les durées sont bornées (2 à 16 mesures par section)."""
+    defaut = plan_par_defaut(style, nb_voix, cible)
+    vbp, sbp = list(bp.get("voix") or []), list(bp.get("sections") or [])
+    if not vbp or not sbp:
+        return defaut
+    pres = [sum(1 for s_ in sbp if k in s_.get("actifs", [])) for k in range(len(vbp))]
+    base = next((k for k, v in enumerate(vbp) if v["role"] == "mélodie" and v["instrument"] in BASES), None)
+    if base is None:
+        base = next((k for k, v in enumerate(vbp) if v["instrument"] in BASES), None)
+    ordre_k = sorted((k for k in range(len(vbp)) if k != base), key=lambda k: (0 if vbp[k]["role"] == "basse" else 1, -pres[k]))
+    choix, entrees = [], []          # voix retenues (dict du plan) et indice d'origine (None = ajoutée)
+    if base is None:
+        choix.append({"instrument": "Piano", "timbre": timbre_ok("Piano", None), "role": "mélodie", "description": "mélodie centrale"})
+        entrees.append(None)
+    else:
+        choix.append(dict(vbp[base], role="mélodie"))
+        entrees.append(base)
+    for k in ordre_k:
+        if len(choix) >= nb_voix:
+            break
+        v = dict(vbp[k])
+        if v["role"] == "mélodie":
+            v["role"] = "contre-chant"
+        if v["instrument"] in [c["instrument"] for c in choix]:
+            continue
+        choix.append(v)
+        entrees.append(k)
+    for v in choix:
+        v.setdefault("description", "d'après l'orchestration de référence")
+        if "doublure" in v:
+            v["doublure"] = doublure_propre(v["doublure"]) or None
+            if v["doublure"] is None:
+                v.pop("doublure")
+    # sections : une entrée par lettre (première occurrence) et l'ordre des occurrences
+    niveaux = {0: "douce", 1: "moyenne", 2: "forte"}
+    uniques, ordre = {}, []
+    for s_ in sbp:
+        ordre.append(s_["lettre"])
+        uniques.setdefault(s_["lettre"], s_)
+    lettres = list(uniques)
+    for sid, u in uniques.items():
+        u["_m"] = max(2, min(16, int(u["mesures"])))
+    while sum(u["_m"] for u in uniques.values()) > MAX_UNIQUES:
+        sid = max(uniques, key=lambda i: uniques[i]["_m"])
+        if uniques[sid]["_m"] <= 2:
+            break
+        uniques[sid]["_m"] -= 2 if uniques[sid]["_m"] > 3 else 1
+    while sum(uniques[i]["_m"] for i in ordre) > MAX_MESURES and len(ordre) > 2:
+        vus = {}
+        for pos_, i in enumerate(ordre):
+            vus.setdefault(i, []).append(pos_)
+        rep_ = [ps[-1] for ps in vus.values() if len(ps) > 1]
+        if not rep_:
+            break
+        ordre.pop(max(rep_))
+    max_niv = max(u.get("niveau", 1) for u in uniques.values())
+    refrain = max((i for i in lettres if uniques[i].get("niveau", 1) == max_niv and max_niv >= 1), key=lambda i: ordre.count(i), default=None)
+    noms = {}
+    for i in lettres:
+        pos_ = [k for k, x in enumerate(ordre) if x == i]
+        if i == refrain:
+            noms[i] = "Refrain"
+        elif pos_[0] == 0 and uniques[i].get("niveau", 1) <= 1 and len(pos_) == 1:
+            noms[i] = "Intro"
+        elif pos_ == [len(ordre) - 1] and uniques[i].get("niveau", 1) == 0:
+            noms[i] = "Outro"
+        elif len(pos_) == 1 and 0 < pos_[0] < len(ordre) - 1:
+            noms[i] = "Pont"
+        else:
+            noms[i] = "Couplet"
+    deja = Counter()
+    for i in lettres:
+        deja[noms[i]] += 1
+        if deja[noms[i]] > 1:
+            noms[i] = f"{noms[i]} {deja[noms[i]]}"
+    secs = []
+    for i in lettres:
+        u = uniques[i]
+        act = [choix[c]["instrument"] for c, k in enumerate(entrees) if k is not None and k in u.get("actifs", [])]
+        secs.append({"id": str(i), "nom": noms[i], "mesures": u["_m"], "energie": niveaux.get(u.get("niveau", 1), "moyenne"), "accords": [], "actives": act})
+    brut = {"titre": defaut["titre"], "tonalite": "Automatique", "sections": secs, "ordre": [str(i) for i in ordre],
+            "voix": [dict(v, reduit_dans=[]) for v in choix],
+            "explication": f"Orchestration calquée sur la fiche « {titre_ref or 'de référence'} » : mêmes sections, mêmes entrées et sorties d'instruments, mêmes doublures."}
+    plan = plan_valide(brut, defaut, nb_voix, cible)
+    # fidélité à la référence : on rétablit les présences exactes (la base joue partout) et on retire les volumes réduits automatiques
+    noms_v = [v["instrument"] for v in plan["voix"]]
+    for s_ in plan["sections"]:
+        src = next((x for x in secs if x["id"] == s_["id"]), None)
+        if src is not None:
+            act = [i for i in src["actives"] if i in noms_v]
+            if plan["voix"][0]["instrument"] not in act:
+                act.insert(0, plan["voix"][0]["instrument"])
+            s_["actives"] = act
+    for v in plan["voix"]:
+        v["reduit"] = []
+    return plan
+
+
+def ajuster_duree(plan, cible):
+    """Si le plan est nettement plus court que la durée visée, répète (couplet, refrain) avant l'outro jusqu'à s'en approcher."""
+    par = {s["id"]: s for s in plan["sections"]}
+    types = {i: type_section(par[i]) for i in par}
+    total = lambda: sum(par[i]["mesures"] for i in plan["ordre"])
+    cou = next((i for i in plan["ordre"] if types[i] == "couplet"), None)
+    ref = next((i for i in plan["ordre"] if types[i] == "refrain"), None)
+    paire = [x for x in (cou, ref) if x]
+    for _ in range(6):
+        if not paire or total() >= 0.85 * cible or total() + sum(par[i]["mesures"] for i in paire) > MAX_MESURES:
+            break
+        pos = len(plan["ordre"]) - 1 if types[plan["ordre"][-1]] == "outro" else len(plan["ordre"])
+        plan["ordre"][pos:pos] = paire
+    return plan
+
+
+def normaliser_presence(plan):
+    """Règles d'orchestration : la base est toujours là ; les instruments « couleur » (violon, flûte, cordes…) ne jouent pas toute la
+    chanson : absents de l'intro, volume réduit dans les couplets, pleins dans les refrains."""
+    voix, secs = plan["voix"], plan["sections"]
+    tous = [v["instrument"] for v in voix]
+    for v in voix:
+        v.setdefault("reduit", [])
+    for s in secs:
+        act = [i for i in s.get("actives", []) if i in tous] or list(tous)
+        if voix[0]["instrument"] not in act:
+            act.insert(0, voix[0]["instrument"])
+        s["actives"] = act
+    total = sum(s["mesures"] for s in secs) or 1
+    for v in voix[1:]:
+        if v["instrument"] not in COULEUR:
+            continue
+        nom = lambda s: s["nom"].lower()
+        if len(secs) > 1 and v["instrument"] in secs[0]["actives"]:
+            secs[0]["actives"] = [i for i in secs[0]["actives"] if i != v["instrument"]]
+        presents = [s for s in secs if v["instrument"] in s["actives"]]
+        if sum(s["mesures"] for s in presents) / total > 0.6:
+            for s in presents:
+                if ("couplet" in nom(s) or "verse" in nom(s)):
+                    s["actives"] = [i for i in s["actives"] if i != v["instrument"]]
+                    break
+        if not any(v["instrument"] in s["actives"] for s in secs):
+            cible = [s for s in secs if "refrain" in nom(s) or "chorus" in nom(s)] or [secs[-1]]
+            for s in cible:
+                s["actives"].append(v["instrument"])
+        for s in secs:
+            if v["instrument"] in s["actives"] and ("couplet" in nom(s) or "verse" in nom(s)) and s["id"] not in v["reduit"]:
+                v["reduit"].append(s["id"])
+    return plan
+
+
+def plan_valide(p, defaut, nb_voix, cible=None):
+    """Remplace par les valeurs de départ tout ce qui est inutilisable : le plan retourné est toujours exploitable."""
+    if not isinstance(p, dict):
+        return defaut
+    out = dict(defaut)
+    secs = []
+    for s in p.get("sections") or []:
+        try:
+            sid, nom, m = str(s["id"]).strip(), str(s.get("nom") or s["id"]).strip()[:30], int(s["mesures"])
+        except Exception:
+            continue
+        if sid and 2 <= m <= 16 and all(x["id"] != sid for x in secs):
+            acc = [str(a)[:12] for a in (s.get("accords") or []) if isinstance(a, (str, int))][:8]
+            secs.append({"id": sid, "nom": nom, "mesures": m, "energie": str(s.get("energie") or "")[:60], "accords": acc,
+                         "actives": [str(x) for x in (s.get("actives") or [])][:12]})
+    ordre = [str(x).strip() for x in (p.get("ordre") or []) if str(x).strip() in {s["id"] for s in secs}]
+    if secs and ordre:
+        secs = [s for s in secs if s["id"] in ordre]
+        par_id = {s["id"]: s["mesures"] for s in secs}
+        if sum(s["mesures"] for s in secs) <= MAX_UNIQUES and sum(par_id[i] for i in ordre) <= MAX_MESURES:
+            out["sections"], out["ordre"] = secs, ordre
+            if cible:
+                ajuster_duree(out, cible)
+    voix = []
+    for v in p.get("voix") or []:
+        if not isinstance(v, dict):
+            continue
+        instr, role = v.get("instrument"), v.get("role")
+        if instr in INSTR_VOIX and role in ROLES and len(voix) < nb_voix:
+            ent = {"instrument": instr, "timbre": timbre_ok(instr, v.get("timbre")), "role": role,
+                   "description": str(v.get("description") or "")[:200]}
+            if isinstance(v.get("mix"), dict):
+                ent["mix"] = mix_propre(v["mix"], role, instr, ent["timbre"])
+            if doublure_propre(v.get("doublure")):
+                ent["doublure"] = doublure_propre(v["doublure"])
+            voix.append(ent)
+    if voix:
+        if voix[0]["role"] != "mélodie":
+            voix[0]["role"] = "mélodie"
+        if voix[0]["instrument"] not in BASES:      # la base de la chanson : piano et/ou guitare
+            voix[0]["instrument"], voix[0]["timbre"] = "Piano", timbre_ok("Piano", None)
+        for v, brut in zip(voix, [x for x in p.get("voix") if isinstance(x, dict) and x.get("instrument") in INSTR_VOIX and x.get("role") in ROLES]):
+            v["reduit"] = [str(i) for i in (brut.get("reduit_dans") or []) if isinstance(i, (str, int))]
+        out["voix"] = voix
+    if isinstance(p.get("titre"), str) and p["titre"].strip():
+        out["titre"] = re.sub(r"[\r\n]+", " ", p["titre"].strip())[:60]
+    if isinstance(p.get("tonalite"), str) and p["tonalite"].strip() in ap.TONALITES:
+        out["tonalite"] = p["tonalite"].strip()
+    if isinstance(p.get("explication"), str) and p["explication"].strip():
+        out["explication"] = p["explication"].strip()[:400]
+    for v in out["voix"]:
+        v["timbre"] = timbre_ok(v["instrument"], v.get("timbre"))
+    ids = {s["id"] for s in out["sections"]}
+    for v in out["voix"]:
+        v["reduit"] = [i for i in v.get("reduit", []) if i in ids]
+    return normaliser_presence(out)
+
+
+TEMPOS_STYLE = [("trap", 140), ("coupé", 125), ("amapiano", 112), ("funk", 105), ("dancehall", 100), ("reggaeton", 95), ("rap", 92), ("hip", 92),
+                ("r&b", 88), ("ballade", 70), ("pop", 110), ("rock", 120), ("jazz", 110), ("afro", 105), ("mbalax", 110), ("reggae", 80)]
+
+
+def tempo_par_defaut(style):
+    st_ = str(style).lower()
+    return next((t for k, t in TEMPOS_STYLE if k in st_), 100)
+
+
+def choisir_tempo(client, modele, style, ambiance, mesure, consignes=""):
+    """Tempo (battements par minute) choisi par Miley selon le style, l'ambiance et les consignes de l'utilisateur ; valeur de repli si la réponse est inutilisable."""
+    defaut = tempo_par_defaut(style)
+    try:
+        rep = client.messages.create(model=modele, max_tokens=300, messages=[{"role": "user", "content":
+            f"Choisis le tempo (battements par minute, noire) le plus juste pour une chanson de style « {style} », mesure {mesure}, ambiance : {ambiance or 'libre'}."
+            + (f"\nConsignes de l'utilisateur à respecter (si elles fixent un tempo, suis-les) :\n{consignes[:1500]}" if consignes else "")
+            + "\nRéponds uniquement par un nombre entier entre 50 et 200."}])
+        m = re.search(r"\d{2,3}", ap._texte(rep))
+        return max(50, min(200, int(m.group(0)))) if m else defaut
+    except Exception as e:
+        if type(e).__name__ in ("RerunException", "StopException"):
+            raise
+        return defaut
+
+
+def minutes_de(cible, tempo, mesure):
+    """Durée (en minutes) d'une chanson de `cible` mesures."""
+    return cible * (_mesure_en_croches(mesure) / 2.0) * 60.0 / tempo / 60.0
+
+
+def planifier_chanson(client, modele, style, tempo, mesure, tonalite, ambiance, cible, nb_voix, inspiration=""):
+    defaut = plan_par_defaut(style, nb_voix, cible)
+    consigne = (
+        f"Tu es compositeur et arrangeur. Prépare le PLAN d'une chanson complète de style « {style} », mesure {mesure}, tempo {int(tempo)}, "
+        f"tonalité : {'au choix' if tonalite == 'Automatique' else tonalite}, ambiance : {ambiance or 'libre'}.\n"
+        f"Durée visée : environ {minutes_de(cible, tempo, mesure):.1f} minutes, soit environ {cible} mesures au total (sections répétées comprises), jamais plus de {MAX_MESURES}. "
+        "Une vraie chanson : intro, plusieurs couplets et refrains, un pont, une fin.\n"
+        f"- sections : la liste des sections DISTINCTES (id court A, B, C…, nom : Intro, Couplet, Refrain, Pont, Outro…, mesures : de 2 à 16, "
+        f"energie : douce, moyenne ou forte, accords : 2 à 4 symboles par section (« C », « Am », « F », « G7 »…), "
+        f"actives : les instruments qui jouent dans cette section). La somme des mesures des sections distinctes ne dépasse pas {MAX_UNIQUES}.\n"
+        "- ordre : la suite des id de sections qui forme la chanson (un refrain qui revient se répète en reprenant le même id).\n"
+        f"- voix : de 2 à {nb_voix} instruments (c'est un MAXIMUM : TOI tu décides lesquels et combien, selon le style, la durée et l'ambiance ; "
+        f"plus il y en a, plus chacun doit avoir un rôle distinct et ne jouer que par moments), chacun avec SA ligne. Instruments possibles : {', '.join(INSTR_VOIX)}. "
+        f"Rôles : {', '.join(ROLES)}.\n"
+        "RÈGLES D'ORCHESTRATION (importantes) :\n"
+        "1. La première voix est la BASE, le cœur de la chanson : la mélodie centrale, jouée au PIANO ou à la GUITARE (rôle « mélodie »), présente dans toutes les sections. "
+        "Les autres instruments gravitent autour d'elle (accompagnement, contre-chants, harmonies, basse) ; la batterie est ajoutée automatiquement.\n"
+        "2. Choisis les autres instruments pour qu'ensemble ils soient agréables à l'oreille et adaptés au style (pas deux instruments qui jouent le même registre avec le même rôle).\n"
+        "3. Un violon, une flûte, des cordes ou des cuivres ne jouent presque jamais toute la chanson : absents de l'intro, plutôt dans les refrains, "
+        "parfois dans les couplets mais à volume réduit (indique alors les id de ces sections dans « reduit_dans »).\n"
+        "4. La structure (sections, ordre, durées) est entièrement libre : adapte-la à la chanson.\n"
+        "5. PRODUCTION (palette de sons) : pense en couches de timbres. Un son principal peut être DOUBLÉ par un autre timbre qui joue les mêmes notes "
+        "(ex. piano clair + lead synthé « Scie », guitare claire + cordes synthé) : indique-le avec « doublure ». Sépare les REGISTRES : basse dans le grave, nappe au milieu, "
+        "ligne principale cristalline (boîte à musique, cloches, lead) dans l'aigu, sans que deux instruments occupent la même zone. Une guitare saturée ajoute du poids dans le refrain. "
+        "Règle la réverbération, le chorus et la brillance (0 à 100) de chaque instrument avec « mix » : nappe très réverbérée, basse sèche et sombre, lead plus brillant.\n"
+        "6. VARIATIONS : fais monter l'énergie (intro douce, couplet moyen, refrain fort) ; un refrain qui revient peut être une variante "
+        "(nouvel id, même idée musicale) ; un pont ou un break apporte du contraste ; le dernier refrain peut être le plus plein.\n"
+        + (f"\nInspiration (principes seulement, à ne pas recopier) :\n{inspiration}\n" if inspiration else "") +
+        '\nRéponds uniquement par un objet JSON : {"titre": "...", "tonalite": "C", "sections": [{"id": "A", "nom": "Intro", "mesures": 4, '
+        '"energie": "douce", "accords": ["C", "G"], "actives": ["Piano"]}], "ordre": ["A", "B"], '
+        '"voix": [{"instrument": "Piano", "timbre": "", "role": "mélodie", "description": "…", "reduit_dans": [], '
+        '"mix": {"reverb": 30, "chorus": 0, "brillance": 55}, "doublure": {"instrument": "Synthé (lead)", "timbre": "Scie", "volume": 50, "octave": 0}}], "explication": "…"} '
+        '("mix" et "doublure" sont facultatifs ; octave : -12, 0 ou 12)')
+    try:
+        rep = ap.creer_message(client, model=modele, max_tokens=6000, messages=[{"role": "user", "content": consigne}])
+        return plan_valide(ap._extraire_json(ap._texte(rep)), defaut, nb_voix, cible)
+    except Exception:
+        return defaut
+
+
+def decalages(plan):
+    """[(section, début, fin)] dans la matière distincte (mesures numérotées à partir de 0)."""
+    out, pos = [], 0
+    for s in plan["sections"]:
+        out.append((s, pos, pos + s["mesures"]))
+        pos += s["mesures"]
+    return out
+
+
+def mesures_totales(plan):
+    par = {s["id"]: s["mesures"] for s in plan["sections"]}
+    return sum(par[i] for i in plan["ordre"])
+
+
+def texte_plan(plan, mesure):
+    """Description du plan donnée aux voix (numéros de mesures de la matière distincte)."""
+    lignes = []
+    for s, a, b in decalages(plan):
+        lignes.append(f"- Mesures {a + 1} à {b} : {s['nom']} ({s['energie'] or 'énergie libre'})"
+                      + (f", accords {' '.join(s['accords'])}" if s["accords"] else "")
+                      + (f" ; instruments qui jouent : {', '.join(s['actives'])}" if s["actives"] else ""))
+    return "\n".join(lignes)
+
+
+# ------------------------------------------------------------------ voix
+
+REGLE_TRIOLETS = (". Les triolets sont autorisés : « (3abc » = trois notes qui durent ensemble 2 croches (un temps) quand L:1/8 ; "
+                  "compte-les ainsi dans la durée de la mesure, et n'en mets que pour un vrai groove ternaire ou une petite ornementation")
+
+
+def _avec_triolets(systeme):
+    return systeme.replace(", pas de (3 triolets", REGLE_TRIOLETS)
+
+
+def _systeme_voix(instrument, role, triolets=False):
+    grave = " Écris dans le grave (de C,, à c)." if instrument == "Basse" else ""
+    return (_avec_triolets(ap.SYSTEME_ABC) if triolets else ap.SYSTEME_ABC
+            .replace("1. Une seule voix mélodique.", f"1. Une seule voix ({role}).")
+            .replace("5. Tessiture chantable (environ de C4 à G5).", f"5. Tessiture adaptée à l'instrument demandé ({instrument}).{grave}"))
+
+
+def composer_voix(client, modele, lead_abc, plan, voix, style, mesure, tempo, tonalite, nb_unique, tentatives=3, inspiration="", richesse="Moyenne", triolets=False):
+    """Écrit la voix d'un instrument sur toute la matière distincte. Retourne le résultat de _boucle_verifiee."""
+    croches = _mesure_en_croches(mesure)
+    silence = f"z{croches}"
+    se_tait = []
+    for s, a, b in decalages(plan):
+        if s["actives"] and voix["instrument"] not in s["actives"]:
+            se_tait.append(f"mesures {a + 1} à {b} ({s['nom']})")
+    consigne = (
+        f"Voici la mélodie principale d'une chanson de style {style} (instrument : {plan['voix'][0]['instrument']}) :\n```abc\n{lead_abc}\n```\n"
+        f"Plan de la matière musicale ({nb_unique} mesures en tout, chaque section n'est écrite qu'une seule fois) :\n{texte_plan(plan, mesure)}\n\n"
+        f"Écris pour {voix['instrument']} {CONSIGNE_ROLE.get(voix['role'], '')}" + (f" {CONSIGNE_INSTR[voix['instrument']]}" if voix["instrument"] in CONSIGNE_INSTR else "") + (f" Idée : {voix['description']}" if voix.get("description") else "") + "\n"
+        f"- Richesse : {richesse} (simple = peu de notes, valeurs longues ; riche = plus de notes, syncopes, ornements).\n"
+        f"- Même tonalité et même chiffrage ({mesure}) que la mélodie, exactement {nb_unique} mesures, sans levée, mêmes sections, même découpage.\n"
+        + (f"- L'instrument se TAIT pendant : {', '.join(se_tait)}. Écris dans ces mesures des mesures entières de silence ({silence}).\n" if se_tait else "")
+        + "- Pas de liaison (-) entre la dernière mesure d'une section et la première de la suivante. Pas de reprises. Pas de symboles d'accords.\n"
+        "- Ne recopie pas la mélodie à l'unisson ni à l'octave ; reste cohérent avec ses accords."
+        + (f"\n\nIdées d'orchestration tirées de pièces étudiées (principes seulement) :\n{inspiration[:3500]}" if inspiration else ""))
+    return ap._boucle_verifiee(client, modele, _systeme_voix(voix["instrument"], voix["role"], triolets), consigne, nb_unique, mesure, tempo, tonalite, tentatives)
+
+
+# ------------------------------------------------------------------ assemblage
+
+def decouper_mesures(abc):
+    """(lignes d'entête, liste de mesures sous forme de texte) d'une partition ABC écrite mesure par mesure."""
+    lignes = [l.strip() for l in abc.replace("\r", "").split("\n") if l.strip() and not l.strip().startswith("%")]
+    entete = [l for l in lignes if re.match(r"^[A-Za-z]:", l)]
+    corps = " ".join(l for l in lignes if not re.match(r"^[A-Za-z]:", l))
+    corps = re.sub(r"\|\]|\|\||:\||\|:", "|", corps)
+    return entete, [m.strip() for m in corps.split("|") if m.strip()]
+
+
+def assembler(abc, plan, titre=None, muets=(), croches=8):
+    """Assemble la voix dans l'ordre de la chanson. Retourne (abc final, nombre de mesures) ou lève ValueError."""
+    entete, mesures = decouper_mesures(abc)
+    attendu = sum(s["mesures"] for s in plan["sections"])
+    if len(mesures) != attendu:
+        raise ValueError(f"{len(mesures)} mesures lues au lieu de {attendu}")
+    par_id = {s["id"]: mesures[a:b] for s, a, b in decalages(plan)}
+    final = []
+    for sid in plan["ordre"]:
+        seg = list(par_id[sid])
+        if sid in muets:
+            seg = [f"z{croches}"] * len(seg)
+        seg[-1] = re.sub(r"-\s*$", "", seg[-1])        # pas de liaison à travers une jonction de sections
+        final += seg
+    tete = []
+    for l in entete:
+        if l.startswith("T:") and titre:
+            l = "T:" + titre
+        tete.append(l)
+    if not any(l.startswith("T:") for l in tete) and titre:
+        tete.insert(1, "T:" + titre)
+    lignes = [" | ".join(final[i:i + 4]) for i in range(0, len(final), 4)]
+    corps = "\n".join(l + (" |]" if k == len(lignes) - 1 else " |") for k, l in enumerate(lignes))
+    return "\n".join(tete) + "\n" + corps + "\n", len(final)
+
+
+# ------------------------------------------------------------------ mélodie principale, section par section
+
+SYSTEME_SECTION = ap.SYSTEME_ABC.replace("5. Tessiture chantable (environ de C4 à G5).",
+                                         "5. Tessiture : celle demandée pour la section dans la consigne (entre G3 et C6 au maximum).")
+
+# Caractère mélodique imposé à chaque type de section : c'est ce qui fait « sentir » les parties de la chanson.
+PROFILS = {
+    "intro": ("registre médium, très peu de notes (2 à 4 par mesure), notes longues et silences, ambitus d'une quinte au plus ; "
+              "expose en version douce et simplifiée l'idée du refrain ; atmosphère suspendue",
+              "termine en suspens, qui appelle le couplet"),
+    "couplet": ("registre MÉDIUM-GRAVE (autour de G3 à G4, ambitus d'une sixte au plus), mouvement surtout par degrés conjoints, rythme posé avec des respirations "
+                "(silences) entre les phrases de 2 mesures en appel et réponse ; mélodie narrative qui raconte ; n'utilise PAS le motif du refrain",
+                "termine sur une demi-cadence (dominante) qui appelle le refrain"),
+    "refrain": ("registre AIGU (autour de D4 à C6, ambitus d'au moins une octave), grands intervalles (quartes, quintes, sixtes) au début des phrases, rythme nettement "
+                "plus dense et plus rythmé (syncopes) que le couplet (au moins 1,3 fois plus de notes par mesure, hauteur moyenne au moins 4 demi-tons au-dessus du couplet) ; "
+                "un HOOK de 2 mesures très mémorisable, répété deux fois avec une variation à la fin ; "
+                "la note la plus haute de toute la chanson tombe ici",
+                "termine de façon conclusive sur la tonique"),
+    "pont": ("CONTRASTE complet : autre rythme que le couplet et le refrain, commence sur un autre degré (IV ou vi), tension qui monte progressivement "
+             "(notes de plus en plus hautes ou rythme qui s'accélère) ; aucune citation du hook",
+             "termine en suspens sur la dominante pour relancer le dernier refrain"),
+    "outro": ("reprend le hook du refrain en valeurs plus longues et plus douces, redescend vers le registre médium-grave, ralentit",
+              "termine de façon conclusive sur la tonique, note longue"),
+}
+
+
+def type_section(sec):
+    nom = (sec.get("nom") or "").lower()
+    for cle, mots in (("intro", ("intro", "prélude", "prelude")), ("refrain", ("refrain", "chorus", "hook")),
+                      ("couplet", ("couplet", "verse", "strophe")), ("pont", ("pont", "bridge", "break", "interlude", "solo")),
+                      ("outro", ("outro", "fin", "coda", "conclusion"))):
+        if any(m in nom for m in mots):
+            return cle
+    return "refrain" if niveau_energie(sec.get("energie") or "") == 2 else "couplet"
+
+
+def profil_mesures(abc, nb):
+    """Moyenne des hauteurs, ambitus et notes par mesure d'une section écrite."""
+    ev = ap.lire_abc(abc)["events"]
+    if not ev:
+        return {"moy": 0.0, "amb": 0, "dens": 0.0}
+    h = [e[2] for e in ev]
+    return {"moy": sum(h) / len(h), "amb": max(h) - min(h), "dens": len(ev) / max(1, nb)}
+
+
+def contraste_suffisant(pc, pr):
+    """Le refrain doit se distinguer du couplet : plus aigu d'au moins 3 demi-tons ET plus dense ou plus étendu ; ou nettement plus dense (1,4 à 1,6 fois)."""
+    ecart = pr["moy"] - pc["moy"]
+    rapport = pr["dens"] / pc["dens"] if pc["dens"] > 0 else 9.0
+    return (ecart >= 3.0 and (rapport >= 1.1 or pr.get("amb", 0) >= pc.get("amb", 0) + 3)) or (ecart >= 1.5 and rapport >= 1.4) or rapport >= 1.6
+
+
+def _en_tete_et_mesures(abc):
+    ent, mes = decouper_mesures(abc)
+    return ent, mes
+
+
+def composer_melodie_sections(client, modele, plan, p, inspiration="", empreintes=None, suivi=None):
+    """Compose la mélodie principale SECTION PAR SECTION, chacune avec son caractère (couplet grave et posé, refrain aigu et dense,
+    pont contrasté…), en commençant par le refrain. Contrôle ensuite que couplet et refrain se distinguent vraiment (un seul essai de correction).
+    Retourne {abc (matière distincte complète), ok, problemes, critique, ressemblance, reecrit_copie, contraste, profils}."""
+    def dire(t):
+        if suivi:
+            suivi(t)
+    secs = plan["sections"]
+    types = {s["id"]: type_section(s) for s in secs}
+    refr = next((s for s in secs if types[s["id"]] == "refrain"), None) or max(secs, key=lambda s: niveau_energie(s.get("energie")))
+    ordre_calc = [refr] + [s for s in secs if s is not refr]
+    ton = p["tonalite"] if p["tonalite"] != "Automatique" else (plan.get("tonalite") if plan.get("tonalite") in ap.TONALITES else "Automatique")
+    res, sim_max, copie = {}, 0.0, False
+
+    def ecrire(s, extra=""):
+        nonlocal ton, sim_max, copie
+        t = types[s["id"]]
+        profil, cadence = PROFILS.get(t, PROFILS["couplet"])
+        ctx = ""
+        if s is not refr and refr["id"] in res:
+            _, mr = _en_tete_et_mesures(res[refr["id"]]["abc"])
+            ctx = ("\nThème du refrain déjà écrit (même univers musical et même tonalité, "
+                   + ("reprends-en l'idée sous une forme simplifiée" if t in ("intro", "outro") else "mais ne le recopie pas") + ") :\n"
+                   + " | ".join(mr)[:1400])
+        ambiance = ((p["ambiance"] + "\n") if p["ambiance"] else "") + (
+            f"Cette pièce est la section « {s['nom']} » ({t}, {s['mesures']} mesures) d'une chanson plus longue ; énergie : {s.get('energie') or 'libre'}.\n"
+            f"CARACTÈRE MÉLODIQUE IMPOSÉ : {profil}.\n"
+            + (f"Accords prévus : {' '.join(s['accords'])}.\n" if s.get("accords") else "")
+            + f"Fin de section : {cadence}." + ctx + (("\n" + extra) if extra else ""))
+        structure = f"Structure : suis le caractère imposé ci-dessus ; fin de section : {cadence} (cette consigne remplace toute cadence finale par défaut)."
+        for _ in range(2):
+            r = ap.composer_abc(client, modele, s["mesures"], p["tempo"], p["style"], p["mesure"], ton, ambiance, p["richesse"], True,
+                                autocritique=False, inspiration=inspiration, empreintes=empreintes, systeme=_avec_triolets(SYSTEME_SECTION) if p.get("triolets") else SYSTEME_SECTION, structure=structure)
+            if r["ok"]:
+                break
+        if not r["ok"]:
+            raise ValueError(f"la section « {s['nom']} » n'a pas pu être vérifiée (mesures fausses) : " + " ".join(r["problemes"]))
+        if ton == "Automatique":
+            ton = ap._tonalite_de(r["abc"])
+        sim_max = max(sim_max, r.get("ressemblance", 0.0))
+        copie = copie or r.get("reecrit_copie", False)
+        r["profil"] = profil_mesures(r["abc"], s["mesures"])
+        return r
+
+    for k, s in enumerate(ordre_calc):
+        dire(f"Miley compose la section « {s['nom']} » ({k + 1}/{len(ordre_calc)}), caractère : {types[s['id']]}…")
+        res[s["id"]] = ecrire(s)
+
+    # contrôle de contraste couplet / refrain
+    contraste = {}
+    cou = next((s for s in secs if types[s["id"]] == "couplet"), None)
+    if cou and refr["id"] != cou["id"]:
+        pc, pr = res[cou["id"]]["profil"], res[refr["id"]]["profil"]
+        if not contraste_suffisant(pc, pr):
+            dire("Couplet et refrain se ressemblent trop : Miley réécrit le couplet pour mieux les distinguer…")
+            cible_moy = pr["moy"] - 4
+            try:
+                r2 = ecrire(cou, f"CORRECTION : le couplet précédent était trop proche du refrain. Écris-le nettement plus GRAVE (hauteur moyenne vers "
+                                 f"{round(cible_moy)} en numéro MIDI, soit environ 4 demi-tons sous le refrain), plus SPARSE (moins de notes par mesure : "
+                                 f"{pr['dens']:.1f} dans le refrain) et plus conjoint.")
+                if r2["profil"]["moy"] < pc["moy"] or r2["profil"]["dens"] < pc["dens"]:
+                    res[cou["id"]] = r2
+                    pc = r2["profil"]
+            except ValueError:
+                pass
+        if not contraste_suffisant(pc, pr):
+            dire("Le refrain ne se détache pas assez du couplet : Miley réécrit le refrain plus aigu et plus dense…")
+            try:
+                r3 = ecrire(refr, f"CORRECTION : le refrain précédent ne se distinguait pas assez du couplet. Écris-le nettement plus AIGU (hauteur moyenne vers "
+                                  f"{round(pc['moy'] + 5)} en numéro MIDI), plus DENSE (au moins {pc['dens'] * 1.4:.1f} notes par mesure) avec des syncopes, "
+                                  "un hook de 2 mesures répété, et un ambitus d'au moins une octave.")
+                if r3["profil"]["moy"] > pr["moy"] or r3["profil"]["dens"] > pr["dens"]:
+                    res[refr["id"]] = r3
+                    pr = r3["profil"]
+            except ValueError:
+                pass
+        contraste = {"couplet": pc, "refrain": pr, "ecart_hauteur": round(pr["moy"] - pc["moy"], 1),
+                     "rapport_densite": round(pr["dens"] / pc["dens"], 2) if pc["dens"] else 0.0,
+                     "suffisant": contraste_suffisant(pc, pr)}
+    entete = _en_tete_et_mesures(res[ordre_calc[0]["id"]]["abc"])[0]
+    mesures = []
+    for s in secs:
+        mesures += _en_tete_et_mesures(res[s["id"]]["abc"])[1]
+    lignes = [" | ".join(mesures[i:i + 4]) for i in range(0, len(mesures), 4)]
+    abc = "\n".join(entete) + "\n" + "\n".join(l + (" |]" if k == len(lignes) - 1 else " |") for k, l in enumerate(lignes)) + "\n"
+    return {"abc": abc, "ok": True, "problemes": [], "critique": [], "ressemblance": sim_max, "reecrit_copie": copie,
+            "contraste": contraste, "profils": {i: r["profil"] for i, r in res.items()}}
+
+
+# ------------------------------------------------------------------ composition complète
+
+def composer_chanson(client, modele, p, inspiration="", empreintes=None, suivi=None):
+    """p : style, tempo, mesure, tonalite, ambiance, richesse, cible, nb_voix. suivi(texte) : message d'avancement facultatif.
+    Retourne un dict : plan, voix [{instrument, timbre, role, abc, ok, probleme}], avertissements, accords."""
+    def dire(t):
+        if suivi:
+            suivi(t)
+
+    if p.get("blueprint"):
+        dire("Miley construit le plan sur l'orchestration de référence…")
+        plan = plan_depuis_orchestration(p["blueprint"], p["style"], p["nb_voix"], p["cible"], p.get("blueprint_titre", ""))
+    else:
+        dire("Miley prépare le plan de la chanson…")
+        plan = planifier_chanson(client, modele, p["style"], p["tempo"], p["mesure"], p["tonalite"], p["ambiance"], p["cible"], p["nb_voix"], inspiration)
+    nb_u, total = sum(s["mesures"] for s in plan["sections"]), mesures_totales(plan)
+    avert = []
+    dire(f"Miley compose la mélodie principale section par section ({nb_u} mesures distinctes, {total} au total)…")
+    lead = composer_melodie_sections(client, modele, plan, p, inspiration, empreintes, suivi)
+    ton_final = ap._tonalite_de(lead["abc"])
+    voix_ok = []
+    v0 = plan["voix"][0]
+    abc0, _ = assembler(lead["abc"], plan, plan["titre"])
+    voix_ok.append(dict(v0, abc=abc0, abc_unique=lead["abc"], ok=True, probleme=""))
+    for v in plan["voix"][1:]:
+        dire(f"Miley écrit la voix de {v['instrument']} ({v['role']})…")
+        try:
+            r = composer_voix(client, modele, lead["abc"], plan, v, p["style"], p["mesure"], p["tempo"], ton_final, nb_u, inspiration=inspiration, richesse=p["richesse"],
+                             triolets=bool(p.get("triolets")))
+            if not r["ok"]:
+                raise ValueError(" ".join(r["problemes"]))
+            abc_v, _ = assembler(r["abc"], plan, plan["titre"])
+            voix_ok.append(dict(v, abc=abc_v, abc_unique=r["abc"], ok=True, probleme=""))
+        except Exception as e:
+            avert.append(f"La voix de {v['instrument']} ({v['role']}) n'a pas pu être vérifiée et n'est pas ajoutée : {e}")
+            voix_ok.append(dict(v, abc="", abc_unique="", ok=False, probleme=str(e)))
+    accords = {}
+    try:
+        autres = [ap.lire_abc(v["abc"])["events"] for v in voix_ok[1:] if v["ok"] and v["abc"]]
+        pseudo = {"events": [e for ev in autres for e in ev]} if autres else None
+        accords = ap.controle_accords(ap.lire_abc(abc0), pseudo)
+    except Exception:
+        pass
+    return {"plan": plan, "voix": voix_ok, "tempo": p["tempo"], "mesure": p["mesure"], "style": p["style"], "total": total,
+            "avertissements": avert, "accords": accords, "critique": lead.get("critique") or [], "ressemblance": lead.get("ressemblance", 0.0),
+            "reecrit_copie": lead.get("reecrit_copie", False), "contraste": lead.get("contraste") or {}, "tonalite": ton_final, "ambiance": p["ambiance"],
+            "richesse": p["richesse"], "triolets": bool(p.get("triolets")), "inspi_texte": inspiration, "plan_reference": p.get("blueprint_titre", "") if p.get("blueprint") else "", "uid": hashlib.md5(str(time.time()).encode()).hexdigest()[:6]}
+
+
+# ------------------------------------------------------------------ écoute
+
+# ------------------------------------------------------------------ batterie par section
+
+# Kits supplémentaires : nom -> (kit dont on prend les sons, motif d'une mesure en 4/4 [(sorte, positions en temps, vélocité)]).
+# Les motifs sont simplifiés : ils donnent la couleur du genre sans reproduire un rythme traditionnel exact.
+KITS_PLUS = {
+    "Pop": ("Rock", [("kick", [0, 2.5], 0.9), ("snare", [1, 3], 0.85), ("hat", [i * 0.5 for i in range(8)], 0.4)]),
+    "Rock dur": ("Rock", [("kick", [0, 0.5, 2, 2.5], 0.95), ("snare", [1, 3], 0.95), ("hat", [i * 0.5 for i in range(8)], 0.5), ("hat_open", [3.5], 0.5)]),
+    "Gospel (shuffle)": ("Funk", [("kick", [0, 2], 0.85), ("snare", [1, 3], 0.85), ("hat", [0, 0.667, 1, 1.667, 2, 2.667, 3, 3.667], 0.4)]),
+    "Zouk": ("Ballade", [("kick", [0, 1, 2, 3], 0.7), ("rim", [1, 3], 0.55), ("hat", [i * 0.5 for i in range(8)], 0.3),
+                         ("shaker", [0.25 + 0.5 * i for i in range(8)], 0.3)]),
+    "Salsa (simplifiée)": ("Latin (congas)", [("kick", [0, 2], 0.6), ("cowbell", [0, 1, 2, 3], 0.4), ("conga_low", [1.5, 3], 0.65),
+                                              ("conga_high", [0.5, 1, 2.5, 3.5], 0.6), ("rim", [0, 1.5, 3], 0.4)]),
+    "Afrobeat": ("Afro", [("kick", [0, 0.75, 2, 2.5], 0.9), ("snare", [1, 3], 0.7), ("hat", [i * 0.25 for i in range(16)], 0.3),
+                          ("conga_high", [0.5, 1.5, 2.5, 3.5], 0.5), ("cowbell", [0, 1.5, 3], 0.35)]),
+    "Coupé-décalé": ("Électronique (808)", [("kick", [0, 0.75, 1.5, 2, 2.75, 3.5], 0.9), ("clap", [1, 3], 0.7), ("hat_open", [1.5, 3.5], 0.4),
+                                           ("shaker", [i * 0.25 for i in range(16)], 0.25)]),
+    "Trap": ("Électronique (808)", [("kick", [0, 1.75, 2.5], 0.95), ("snare", [2], 0.9), ("hat", [i * 0.5 for i in range(8)], 0.35),
+                                    ("hat", [3.5, 3.625, 3.75, 3.875], 0.3)]),
+    "Pop dansante (four on the floor)": ("Rock", [("kick", [0, 1, 2, 3], 0.9), ("clap", [1, 3], 0.75), ("hat", [i * 0.5 for i in range(8)], 0.35),
+                                                  ("hat_open", [0.5, 1.5, 2.5, 3.5], 0.4), ("tambourin", [1, 3], 0.4)]),
+    "Pop backbeat (couplets)": ("Rock", [("kick", [0, 2], 0.85), ("snare", [1, 3], 0.85), ("hat", [i * 0.5 for i in range(8)], 0.38)]),
+    "Pop half-time (power ballad)": ("Ballade", [("kick", [0, 2.5], 0.8), ("snare", [2], 0.9), ("hat", [0, 1, 2, 3], 0.35), ("rim", [3.5], 0.3)]),
+    "Ska / calypso": ("Rock", [("kick", [0, 2], 0.75), ("rim", [1, 3], 0.55), ("hat_open", [0.5, 1.5, 2.5, 3.5], 0.45), ("hat", [0, 1, 2, 3], 0.3)]),
+    "Reggaeton (dembow)": ("Hip-hop", [("kick", [0, 1, 2, 3], 0.9), ("snare", [0.75, 1.5, 2.75, 3.5], 0.8), ("hat", [i * 0.5 for i in range(8)], 0.3)]),
+    # --- pop (le 3e élément, facultatif, est le motif de la 2e mesure de chaque paire : il évite la répétition à l'identique)
+    "Pop syncopé": ("Rock", [("kick", [0, 0.75, 2, 2.5], 0.9), ("snare", [1, 3], 0.85), ("hat", [i * 0.5 for i in range(8)], 0.4)],
+                    [("kick", [0, 0.75, 2, 3.25], 0.9), ("snare", [1, 3], 0.85), ("hat", [i * 0.5 for i in range(8)], 0.4)]),
+    "Pop électro (clap)": ("Électronique (808)", [("kick", [0, 2, 2.75], 0.9), ("clap", [1, 3], 0.8), ("hat", [i * 0.5 for i in range(8)], 0.33), ("hat_open", [3.5], 0.4)],
+                           [("kick", [0, 1.5, 2], 0.9), ("clap", [1, 3], 0.8), ("hat", [i * 0.5 for i in range(8)], 0.33), ("hat_open", [1.5, 3.5], 0.4)]),
+    "Pop ballade (rim)": ("Ballade", [("kick", [0, 2.5], 0.7), ("rim", [1, 3], 0.5), ("hat", [i * 0.5 for i in range(8)], 0.25)],
+                          [("kick", [0, 2, 3.5], 0.7), ("rim", [1, 3], 0.5), ("hat", [i * 0.5 for i in range(8)], 0.25)]),
+    "Pop-rock (charleston ouvert)": ("Rock", [("kick", [0, 2, 2.5], 0.9), ("snare", [1, 3], 0.9), ("hat", [i * 0.5 for i in range(8)], 0.4), ("hat_open", [3.5], 0.5)]),
+    "Pop funky (16es)": ("Funk", [("kick", [0, 0.75, 2, 2.5], 0.85), ("snare", [1, 3], 0.85), ("snare", [1.75, 3.75], 0.2), ("hat", [i * 0.25 for i in range(16)], 0.3)],
+                         [("kick", [0, 0.75, 2, 3.25], 0.85), ("snare", [1, 3], 0.85), ("snare", [0.5, 2.75], 0.2), ("hat", [i * 0.25 for i in range(16)], 0.3)]),
+    "Pop acoustique (rim + shaker)": ("Ballade", [("kick", [0, 2], 0.6), ("rim", [1, 3], 0.5), ("shaker", [i * 0.5 for i in range(8)], 0.3), ("tambourin", [1, 3], 0.3)]),
+    # --- hip-hop / rap
+    "Hip-hop boom bap": ("Hip-hop", [("kick", [0, 1.75, 2.5], 0.95), ("snare", [1, 3], 0.9), ("hat", [i * 0.5 for i in range(8)], 0.35)],
+                         [("kick", [0, 1.75, 3.25], 0.95), ("snare", [1, 3], 0.9), ("hat", [i * 0.5 for i in range(8)], 0.35), ("hat_open", [3.5], 0.3)]),
+    "Hip-hop lo-fi": ("Hip-hop", [("kick", [0, 1.5, 2.75], 0.8), ("snare", [1, 3], 0.6), ("snare", [2.25], 0.2), ("hat", [0.5, 1, 1.5, 2, 2.5, 3, 3.5], 0.25)],
+                      [("kick", [0, 1.5, 2.5], 0.8), ("snare", [1, 3], 0.6), ("snare", [3.75], 0.2), ("hat", [0.5, 1, 1.5, 2, 2.5, 3, 3.5], 0.25)]),
+    "Hip-hop trap-soul (half-time)": ("Électronique (808)", [("kick", [0, 1.75, 2.5], 0.9), ("snare", [2], 0.9), ("hat", [i * 0.5 for i in range(7)], 0.3),
+                                                           ("hat", [3.5, 3.75], 0.3)]),
+    "Rap old school": ("Hip-hop", [("kick", [0, 1.5, 2.5], 0.95), ("snare", [1, 3], 0.9), ("hat", [i * 0.5 for i in range(8)], 0.3)],
+                       [("kick", [0, 0.5, 2.5], 0.95), ("snare", [1, 3], 0.9), ("hat", [i * 0.5 for i in range(8)], 0.3)]),
+    # --- R&B / soul
+    "R&B slow jam (half-time)": ("Ballade", [("kick", [0, 1.75, 2.75], 0.8), ("snare", [2], 0.85), ("hat", [i * 0.5 for i in range(8)], 0.25), ("rim", [3.5], 0.25)],
+                                 [("kick", [0, 1.75, 3.25], 0.8), ("snare", [2], 0.85), ("hat", [i * 0.5 for i in range(8)], 0.25)]),
+    "R&B groove (ghost notes)": ("Funk", [("kick", [0, 0.75, 2.25], 0.85), ("snare", [1, 3], 0.8), ("snare", [1.75, 2.75, 3.75], 0.2), ("hat", [i * 0.25 for i in range(16)], 0.27)],
+                                 [("kick", [0, 1.5, 2.25], 0.85), ("snare", [1, 3], 0.8), ("snare", [0.75, 2.75], 0.2), ("hat", [i * 0.25 for i in range(16)], 0.27)]),
+    "R&B clap mid-tempo": ("Hip-hop", [("kick", [0, 2.5], 0.85), ("clap", [1, 3], 0.75), ("hat", [i * 0.5 for i in range(8)], 0.3), ("hat_open", [3.5], 0.3)],
+                           [("kick", [0, 1.75, 2.5], 0.85), ("clap", [1, 3], 0.75), ("hat", [i * 0.5 for i in range(8)], 0.3)]),
+    "Neo-soul (swing)": ("Jazz (balais)", [("kick", [0, 2.667], 0.7), ("snare", [1, 3], 0.55), ("hat", [0, 0.667, 1, 1.667, 2, 2.667, 3, 3.667], 0.3), ("rim", [1.667], 0.2)]),
+    # --- rock doux / ballade
+    "Soft rock (rim)": ("Ballade", [("kick", [0, 2], 0.7), ("rim", [1, 3], 0.55), ("hat", [i * 0.5 for i in range(8)], 0.3), ("tambourin", [3.5], 0.25)]),
+    "Rock medium (ride)": ("Rock", [("kick", [0, 2, 2.5], 0.85), ("snare", [1, 3], 0.85), ("ride", [i * 0.5 for i in range(8)], 0.4)]),
+    "Rock ballade (toms)": ("Ballade", [("kick", [0, 2.5], 0.8), ("snare", [1, 3], 0.7), ("hat", [0, 1, 2, 3], 0.35)],
+                            [("kick", [0, 2.5], 0.8), ("snare", [1, 3], 0.7), ("hat", [0, 1, 2, 3], 0.35), ("tom", [3.5], 0.4)]),
+    # --- autres genres
+    "Reggae (steppers)": ("Reggae (one drop)", [("kick", [0, 1, 2, 3], 0.8), ("rim", [2], 0.75), ("hat", [0.5, 1.5, 2.5, 3.5], 0.5)]),
+    "Reggae (rockers)": ("Reggae (one drop)", [("kick", [0, 2], 0.85), ("rim", [1, 3], 0.7), ("hat", [i * 0.5 for i in range(8)], 0.4)]),
+    "Funk (16es)": ("Funk", [("kick", [0, 0.75, 1.5, 2.75], 0.9), ("snare", [1, 3], 0.9), ("snare", [1.75, 2.25, 3.75], 0.22), ("hat", [i * 0.25 for i in range(16)], 0.35)],
+                    [("kick", [0, 0.75, 2, 3.25], 0.9), ("snare", [1, 3], 0.9), ("snare", [0.5, 2.75], 0.22), ("hat", [i * 0.25 for i in range(16)], 0.35)]),
+    "Afrobeat léger": ("Afro", [("kick", [0, 2.25], 0.8), ("rim", [1, 3], 0.6), ("hat", [i * 0.5 for i in range(8)], 0.3), ("conga_high", [0.5, 2.5], 0.45)]),
+    "Trap lourd": ("Électronique (808)", [("kick", [0, 1.25, 2.75], 0.95), ("snare", [2], 0.9), ("hat", [i * 0.5 for i in range(7)], 0.3), ("hat", [3.5, 3.625, 3.75, 3.875], 0.3)]),
+    "Amapiano (shaker)": ("Hip-hop", [("kick", [0, 1, 2, 3], 0.7), ("clap", [3], 0.55), ("shaker", [i * 0.25 for i in range(16)], 0.28), ("hat_open", [0.5, 1.5, 2.5, 3.5], 0.3)]),
+    "Blues (shuffle)": ("Jazz (balais)", [("kick", [0, 2], 0.7), ("snare", [1, 3], 0.7), ("hat", [0, 0.667, 1, 1.667, 2, 2.667, 3, 3.667], 0.4)]),
+    "Gospel (backbeat)": ("Funk", [("kick", [0, 2.5], 0.8), ("snare", [1, 3], 0.9), ("hat", [i * 0.5 for i in range(8)], 0.4), ("tambourin", [0.5, 1.5, 2.5, 3.5], 0.3)]),
+}
+NOTES_PERC = dict(ap.NOTES_PERCUSSION, crash=49, tambourin=54)
+
+
+# ---- kits pop générés : 40 combinaisons choisies (grosse caisse x caisse claire / clap x charleston), chacune avec un motif de 2e mesure différent
+_POP_KICKS = {"simple": ([0, 2.5], [0, 2, 3.5]), "doublée": ([0, 2, 2.5], [0, 2, 3.5]), "syncopée": ([0, 0.75, 2, 2.5], [0, 0.75, 2, 3.25]),
+              "décalée": ([0, 1.5, 2.5], [0, 1.5, 3.25]), "sur chaque temps": ([0, 1, 2, 3], [0, 1, 2, 2.75, 3]), "lourde": ([0, 1.75, 2.5], [0, 1.75, 3.25]),
+              "marchante": ([0, 0.5, 2, 2.75], [0, 0.5, 2, 3.5]), "aérée": ([0, 2.25], [0, 2.25, 3.5]), "en rebond": ([0, 1.5, 2, 3.25], [0, 1.5, 2, 2.75]),
+              "contretemps": ([0, 0.75, 2.5], [0, 0.75, 2.25, 3.5])}
+_POP_BACKS = {"caisse claire": ("snare", [1, 3], 0.85), "clap": ("clap", [1, 3], 0.78), "rimshot": ("rim", [1, 3], 0.6), "demi-temps": ("snare", [2], 0.88)}
+_POP_HATS = {"croches": [("hat", [i * 0.5 for i in range(8)], 0.37)],
+             "noires": [("hat", [0, 1, 2, 3], 0.35)],
+             "doubles-croches": [("hat", [i * 0.25 for i in range(16)], 0.27)],
+             "ouvert sur les contretemps": [("hat", [0, 1, 2, 3], 0.3), ("hat_open", [0.5, 1.5, 2.5, 3.5], 0.38)],
+             "croches + ouvert en fin": [("hat", [i * 0.5 for i in range(7)], 0.37), ("hat_open", [3.5], 0.45)],
+             "ride": [("ride", [i * 0.5 for i in range(8)], 0.38)],
+             "shaker + tambourin": [("shaker", [i * 0.5 for i in range(8)], 0.3), ("tambourin", [1, 3], 0.3)]}
+
+
+def _kits_pop_generes():
+    """([(nom, (kit sonore, motif, motif 2e mesure))], [(nom, tempo min, tempo max)]) : 40 kits pop numérotés à partir de 11."""
+    combos = []
+    for kk in _POP_KICKS:
+        for bb in _POP_BACKS:
+            for hh in _POP_HATS:
+                if bb == "demi-temps" and kk in ("sur chaque temps", "marchante", "contretemps", "en rebond"):
+                    continue          # grosse caisse trop chargée pour un demi-temps
+                if kk == "sur chaque temps" and bb == "rimshot":
+                    continue
+                if hh == "doubles-croches" and kk in ("marchante", "en rebond", "contretemps"):
+                    continue          # trop dense avec des charlestons en doubles-croches
+                combos.append((kk, bb, hh))
+    # sélection régulière et reproductible de 40 combinaisons, en variant d'abord la caisse claire puis le charleston
+    pas = len(combos) / 40.0
+    choisis = [combos[int(i * pas)] for i in range(40)]
+    kits, liste = [], []
+    for n, (kk, bb, hh) in enumerate(choisis, 11):
+        k1, k2 = _POP_KICKS[kk]
+        sorte, pos, v = _POP_BACKS[bb]
+        base = [("snare" if sorte == "snare" else sorte, pos, v)] + _POP_HATS[hh]
+        nom = f"Pop {n} ({kk}, {bb}, charleston {hh})" if hh not in ("ride", "shaker + tambourin") else f"Pop {n} ({kk}, {bb}, {hh})"
+        son = "Électronique (808)" if sorte == "clap" else "Ballade" if bb in ("rimshot", "demi-temps") else "Rock"
+        kits.append((nom, (son, [("kick", k1, 0.9)] + base, [("kick", k2, 0.9)] + base)))
+        if bb == "demi-temps":
+            tmin, tmax = 50, 95
+        elif kk == "sur chaque temps":
+            tmin, tmax = 105, 135
+        elif hh == "doubles-croches":
+            tmin, tmax = 85, 125
+        elif bb == "rimshot":
+            tmin, tmax = 60, 115
+        else:
+            tmin, tmax = 70, 140
+        liste.append((nom, tmin, tmax))
+    return kits, liste
+
+
+_KITS_POP, _LISTE_POP = _kits_pop_generes()
+KITS_PLUS.update(dict(_KITS_POP))
+
+
+# kit de batterie proposé d'office selon le style (parmi tous les kits, y compris ceux propres à la chanson complète)
+# plusieurs kits (motifs) par style : (kit, tempo minimum, tempo maximum). Le premier est le kit « classique » du style ; pour une nouvelle chanson, le kit est tiré parmi ceux
+# qui vont avec le tempo, de façon stable pour une chanson donnée (même chanson = même kit). On peut toujours le changer dans « Style de batterie ».
+KITS_PAR_STYLE = {
+    "Pop": [("Pop", 60, 160), ("Pop backbeat (couplets)", 75, 140), ("Pop syncopé", 85, 140), ("Pop dansante (four on the floor)", 105, 135), ("Pop électro (clap)", 95, 135),
+            ("Pop funky (16es)", 90, 125), ("Pop-rock (charleston ouvert)", 95, 150), ("Pop acoustique (rim + shaker)", 65, 115),
+            ("Pop half-time (power ballad)", 50, 90), ("Pop ballade (rim)", 45, 90)],
+    "Rock": [("Rock dur", 90, 200), ("Rock medium (ride)", 80, 160), ("Pop-rock (charleston ouvert)", 95, 150), ("Rock ballade (toms)", 45, 90), ("Soft rock (rim)", 55, 110)],
+    "Ballade": [("Pop ballade (rim)", 40, 100), ("Soft rock (rim)", 50, 100), ("Pop half-time (power ballad)", 45, 95), ("Rock ballade (toms)", 45, 95), ("Ballade", 40, 100)],
+    "Blues": [("Blues (shuffle)", 60, 150), ("Jazz (balais)", 50, 160)],
+    "Gospel": [("Gospel (shuffle)", 60, 150), ("Gospel (backbeat)", 70, 140), ("Pop half-time (power ballad)", 50, 90)],
+    "Hip-hop (instrumental)": [("Hip-hop boom bap", 70, 110), ("Hip-hop lo-fi", 60, 95), ("Hip-hop trap-soul (half-time)", 120, 170), ("Hip-hop", 60, 120)],
+    "Rap (instrumental)": [("Hip-hop boom bap", 70, 110), ("Rap old school", 80, 110), ("Hip-hop lo-fi", 60, 95), ("Hip-hop", 60, 120)],
+    "Trap": [("Trap", 100, 180), ("Trap lourd", 120, 180), ("Hip-hop trap-soul (half-time)", 120, 170)],
+    "R&B / Soul": [("R&B slow jam (half-time)", 50, 90), ("R&B groove (ghost notes)", 70, 110), ("R&B clap mid-tempo", 70, 105), ("Neo-soul (swing)", 60, 100)],
+    "Funk": [("Funk", 90, 130), ("Funk (16es)", 90, 125), ("Pop funky (16es)", 90, 125)],
+    "Reggae": [("Reggae (one drop)", 60, 100), ("Reggae (steppers)", 70, 110), ("Reggae (rockers)", 70, 110)],
+    "Dancehall": [("Reggaeton (dembow)", 80, 115), ("Reggae (steppers)", 80, 110)],
+    "Reggaeton": [("Reggaeton (dembow)", 80, 110)],
+    "Coupé-décalé": [("Coupé-décalé", 105, 140)],
+    "Amapiano": [("Amapiano (shaker)", 100, 120), ("Coupé-décalé", 105, 125)],
+    "Afrobeat": [("Afrobeat", 95, 130), ("Afrobeat léger", 90, 125), ("Afro", 90, 130)],
+    "Mbalax (Sénégal)": [("Mbalax (sabar)", 90, 160), ("Afro", 90, 140)],
+    "Zouk": [("Zouk", 60, 110), ("Ballade", 55, 100)],
+    "Salsa / latin": [("Salsa (simplifiée)", 90, 200), ("Latin (congas)", 90, 200)],
+}
+KITS_PAR_STYLE["Pop"] = KITS_PAR_STYLE["Pop"] + _LISTE_POP
+KIT_STYLE = {st_: kk[0][0] for st_, kk in KITS_PAR_STYLE.items()}      # kit classique de chaque style
+
+
+def kits_du_style(style):
+    return [k for k, _, _ in KITS_PAR_STYLE.get(style, [])]
+
+
+def kit_defaut(ch, arr=None):
+    """Kit de batterie d'une chanson : celui choisi (ch["kit_batterie"]) sinon tiré parmi les kits du style qui vont avec le tempo (stable pour une chanson)."""
+    voulu = ch.get("kit_batterie")
+    if voulu and voulu in tous_les_kits():
+        return voulu
+    liste = KITS_PAR_STYLE.get(ch.get("style"))
+    if not liste:
+        return (arr or ap.arrangement_par_defaut(ch.get("style")))["kit"]
+    try:
+        t = float(ch.get("tempo") or 100)
+    except Exception:
+        t = 100.0
+    ok = [k for k, a, b in liste if a <= t <= b] or [liste[0][0]]
+    return ok[int(hashlib.md5(str(ch.get("uid", "")).encode()).hexdigest()[:6], 16) % len(ok)]
+
+
+def tous_les_kits():
+    return list(ap.TIMBRES.get("Batterie") or []) + list(KITS_PLUS)
+
+
+def kit_son(kit):
+    return KITS_PLUS[kit][0] if kit in KITS_PLUS else kit
+
+
+def niveau_energie(texte):
+    t = (texte or "").lower()
+    if any(m in t for m in ("douce", "faible", "calme", "légère", "legere", "intim")):
+        return 0
+    if any(m in t for m in ("forte", "intense", "pleine", "puissante", "explos")):
+        return 2
+    return 1
+
+
+FACTEUR_ENERGIE = {0: 0.8, 1: 0.92, 2: 1.0}
+
+
+def pattern_section(kit, beats, mb):
+    """[(début, sorte, vélocité)] pour une section, avec le motif du kit."""
+    if kit in KITS_PLUS and abs(mb - 4) < 1e-6:
+        ev = []
+        entree = KITS_PLUS[kit]
+        for m in range(int(np.ceil(beats / mb))):
+            motif = entree[2] if len(entree) > 2 and m % 2 == 1 else entree[1]
+            for sorte, pos, v in motif:
+                ev += [(m * mb + x, sorte, v) for x in pos]
+        return sorted([e for e in ev if e[0] < beats - 1e-9], key=lambda e: e[0])
+    return ap._pattern_batterie(beats, mb, kit_son(kit))
+
+
+def _variations_batterie(out, typ, e, nbm, mb, calee):
+    """Fait vivre le motif d'une section (4/4) : crash toutes les 4 mesures et charleston ouvert au refrain, demi-temps et ride au pont,
+    petits remplissages en fin de phrase (4 et 8 mesures), notes fantômes au couplet. `calee` = la grosse caisse suit déjà la basse (on n'y touche pas)."""
+    ev, ajout = list(out), []
+    a_kick = any(s_ == "kick" for _, s_, _ in ev)
+    a_hat = any(s_ == "hat" for _, s_, _ in ev)
+    for m in range(nbm):
+        o = m * mb
+        p4, p8 = m % 4, m % 8
+        if typ == "pont":
+            ev = [x for x in ev if not (o - 1e-9 <= x[0] < o + mb - 1e-9 and x[1] in ("snare", "clap", "rim", "hat", "hat_open"))]
+            mont = m / max(1, nbm - 1)
+            ajout.append((o + 2.0, "snare", round(0.65 + 0.3 * mont, 2)))
+            ajout += [(o + b, "ride", round(0.35 + 0.3 * mont, 2)) for b in (0, 1, 2, 3)]
+            if m % 2 == 1 and m < nbm - 1:
+                ajout.append((o + 3.5, "tom", 0.5))
+        elif typ == "refrain" and e >= 2:
+            if a_hat:
+                ev = [(d, ("hat_open" if (abs(d - (o + 3.5)) < 1e-9 and s_ == "hat") else s_), (0.55 if (abs(d - (o + 3.5)) < 1e-9 and s_ == "hat") else v))
+                      for d, s_, v in ev]
+            if p4 == 0 and m > 0:
+                ajout.append((o, "crash", 0.7))
+            if a_kick and not calee and m % 2 == 1:
+                ajout.append((o + 1.5, "kick", 0.7))
+            if p4 == 3 and m < nbm - 1:
+                if p8 == 7:
+                    ajout += [(o + 3.0, "snare", 0.5), (o + 3.25, "snare", 0.58), (o + 3.5, "tom", 0.72), (o + 3.75, "tom", 0.82)]
+                else:
+                    ajout += [(o + 3.5, "snare", 0.55), (o + 3.75, "snare", 0.7)]
+        elif typ in ("couplet", "intro", "outro"):
+            if p8 == 7 and m < nbm - 1 and typ == "couplet":
+                ajout += [(o + 3.5, "tom", 0.5), (o + 3.75, "tom", 0.6)]
+            if typ == "couplet" and nbm >= 8 and m >= nbm // 2 and m % 2 == 0 and any(s_ == "snare" for _, s_, _ in ev):
+                ajout.append((o + 1.75, "snare", 0.28))          # note fantôme : le couplet se tend vers le refrain
+    return sorted(ev + ajout, key=lambda x: x[0])
+
+
+def _caler_kick(out, attaques, nbm, mb, tol=0.13):
+    """La grosse caisse suit la basse : on garde les coups sur les temps, on retire les coups en syncope que la basse ne joue pas,
+    et on ajoute (2 par mesure au plus) les attaques de basse tombant sur une croche, hors des temps de caisse claire."""
+    kicks = [x for x in out if x[1] == "kick"]
+    if not kicks or not attaques:
+        return out
+    vk = max(v for _, _, v in kicks)
+    reste = [x for x in out if x[1] != "kick"]
+    snares = [d for d, s_, _ in reste if s_ in ("snare", "clap")]
+    nouveaux = []
+    for m in range(nbm):
+        o = m * mb
+        att = [b - o for b in attaques if o - 1e-9 <= b < o + mb - 1e-9]
+        if not att:
+            nouveaux += [x for x in kicks if o - 1e-9 <= x[0] < o + mb - 1e-9]
+            continue
+        deja = []
+        for d, s_, v in kicks:
+            if not (o - 1e-9 <= d < o + mb - 1e-9):
+                continue
+            rel = d - o
+            if abs(rel - round(rel)) < 1e-6 or any(abs(rel - a_) <= tol for a_ in att):
+                nouveaux.append((d, s_, v))
+                deja.append(rel)
+        ajouts = 0
+        for a_ in sorted(att):
+            a2 = round(a_ * 2) / 2.0
+            if abs(a_ - a2) > tol or any(abs(a2 - r_) < 0.2 for r_ in deja) or ajouts >= 2:
+                continue
+            if any(abs((o + a2) - sd) < 0.2 for sd in snares):
+                continue
+            nouveaux.append((o + a2, "kick", round(vk * 0.85, 2)))
+            deja.append(a2)
+            ajouts += 1
+    return sorted(reste + nouveaux, key=lambda x: x[0])
+
+
+def _notes_accord_final(tonalite):
+    """Notes MIDI de l'accord final (triade majeure ou mineure de la tonalité + tonique grave), ou [] si la tonalité n'est pas lisible."""
+    m = re.match(r"\s*([A-Ga-g])([#b♯♭]?)\s*(m|min|minor|mineur|maj|major|majeur)?\s*$", str(tonalite or ""), re.I)
+    if not m:
+        return []
+    pc = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}[m.group(1).upper()]
+    pc += 1 if m.group(2) in ("#", "♯") else -1 if m.group(2) in ("b", "♭") else 0
+    reste = (m.group(3) or "").lower()
+    mineur = reste in ("m", "min", "minor", "mineur")
+    r = 48 + (pc % 12)
+    return [36 + (pc % 12), r, r + (3 if mineur else 4), r + 7]
+
+
+def _fin_batterie(out, beats, mb):
+    """Dernière section : remplissage au dernier temps de l'avant-dernière mesure, puis un seul coup (grosse caisse + crash) sur le 1er temps de la dernière mesure."""
+    deb = beats - mb
+    garde = [x for x in out if x[0] < deb - 1e-9]
+    if deb - 1.0 >= 0:
+        garde = [x for x in garde if x[0] < deb - 1.0 - 1e-9 or x[1] in ("crash", "ride")]
+        garde += [(deb - 1.0 + i * 0.25, "snare", round(0.45 + 0.1 * i, 2)) for i in range(4)]
+    garde += [(deb, "kick", 0.95), (deb, "crash", 0.95)]
+    return sorted(garde, key=lambda x: x[0])
+
+
+def construire_batterie(ch, kit, mb, percussions=False, tambourin=False, roulement=False, break_pont=False, variations=False, basse=None, fin=False):
+    """Piste de batterie qui suit la structure : douce dans l'intro, pleine dans les refrains, avec des roulements aux changements
+    de section et une cymbale crash quand l'énergie monte. Retourne ([(temps, sorte, vélocité)], nombre de temps total).
+    variations : motifs qui changent selon la section (crash/charleston ouvert au refrain, demi-temps et ride au pont, remplissages de fin de phrase) ;
+    basse : liste des attaques de la basse (en temps) -> la grosse caisse les suit ; fin : vraie fin (dernier remplissage puis coup final)."""
+    plan = ch["plan"]
+    par = {s["id"]: s for s in plan["sections"]}
+    ev, pos, prec = [], 0.0, None
+    ordre = plan["ordre"]
+    for k, sid in enumerate(ordre):
+        sec = par[sid]
+        beats = sec["mesures"] * mb
+        e = niveau_energie(sec.get("energie") or sec.get("nom"))
+        base = pattern_section(kit, beats, mb)
+        suivant = par[ordre[k + 1]] if k + 1 < len(ordre) else None
+        fill = bool(suivant) and (niveau_energie(suivant.get("energie") or suivant.get("nom")) > e or "refrain" in suivant["nom"].lower()
+                                  or "chorus" in suivant["nom"].lower()) and beats >= 2 * mb
+        out = []
+        for d, sorte, v in base:
+            if e == 0:
+                sorte = "rim" if sorte in ("snare", "clap") else "hat" if sorte == "hat_open" else sorte
+                v *= 0.65
+            elif e == 1:
+                v *= 0.85
+            if fill and d >= beats - min(mb, 1.0) - 1e-9:
+                continue
+            out.append((d, sorte, min(1.0, v)))
+        quatre = abs(mb - 4) < 1e-6
+        typ = type_section(sec)
+        calee = False
+        if basse and quatre:
+            rel = [b - pos for b in basse if pos - 1e-9 <= b < pos + beats - 1e-9]
+            if rel:
+                out = _caler_kick(out, rel, sec["mesures"], mb)
+                calee = True
+        if variations and quatre and sec["mesures"] >= 2:
+            out = _variations_batterie(out, typ, e, sec["mesures"], mb, calee)
+        est_break = break_pont and any(m_ in sec["nom"].lower() for m_ in ("pont", "bridge", "break"))
+        if est_break:
+            out = [(d, sorte, v) for d, sorte, v in out if d >= mb - 1e-9]      # silence de batterie sur la première mesure
+        if fill and roulement and abs(mb - 4) < 1e-6:
+            out = [x for x in out if x[0] < beats - 2.0 - 1e-9]
+            out += [(beats - 2.0 + i * 0.25, "snare", round(0.4 + 0.07 * i, 2)) for i in range(8)]       # montée de caisse claire en doubles-croches
+        elif fill:
+            f = beats - 1.0 if mb >= 3 else beats - 0.5
+            out += [(f, "snare", 0.55), (f + 0.25, "snare", 0.65), (f + 0.5, "tom", 0.75), (f + 0.75, "tom", 0.85)] if mb >= 3 \
+                else [(f, "tom", 0.75), (f + 0.25, "tom", 0.85)]
+        if e == 2 and (prec is None or prec < 2) and not est_break:
+            out.append((0.0, "crash", 0.8))
+        if tambourin and e >= 1:
+            pas_t = 0.5 if (e == 2 and abs(mb - 4) < 1e-6) else 1.0
+            out += [(x, "tambourin", 0.35 if e == 2 else 0.25) for x in np.arange(0, beats, pas_t)]
+        if percussions and e >= 1:
+            pas = 0.5 if abs(mb - 4) < 1e-6 else 1.0
+            out += [(x, "shaker", 0.22) for x in np.arange(0, beats, pas)]
+            if e == 2 and abs(mb - 4) < 1e-6:
+                out += [(m * mb + x, "conga_high", 0.4) for m in range(sec["mesures"]) for x in (1.5, 3.5)]
+        if fin and k == len(ordre) - 1 and quatre and beats >= mb:
+            out = _fin_batterie(out, beats, mb)
+        ev += [(pos + d, sorte, v) for d, sorte, v in out]
+        pos += beats
+        prec = e
+    return sorted(ev, key=lambda x: x[0]), pos
+
+
+def _crash(vel):
+    n = int(1.6 * ap.SR)
+    t = np.arange(n) / ap.SR
+    return np.diff(ap._RNG.standard_normal(n + 1)) * np.exp(-t * 3.2) * 0.35 * vel
+
+
+def _tambourin(vel):
+    """Tambourin synthétique : bruit aigu très bref avec léger tintement."""
+    n = int(0.12 * ap.SR)
+    t = np.arange(n) / ap.SR
+    bruit = np.diff(ap._RNG.standard_normal(n + 1))
+    return (bruit * np.exp(-t * 38) * 0.28 + np.sin(2 * np.pi * 6200 * t) * np.exp(-t * 60) * 0.06) * vel
+
+
+def audio_batterie(evs, tempo, n_total, kit):
+    """Signal mono de la batterie (synthèse interne)."""
+    spb = 60.0 / tempo
+    tampon = np.zeros(max(n_total, int(max((e[0] for e in evs), default=0) * spb * ap.SR) + 3 * ap.SR), dtype=np.float64)
+    for d, sorte, v in evs:
+        son = _crash(v) if sorte == "crash" else _tambourin(v) if sorte == "tambourin" else ap.synth_batterie(sorte, v * 0.7, kit_son(kit))
+        a = int(d * spb * ap.SR)
+        son = np.asarray(son, dtype=np.float64)[:max(0, len(tampon) - a)]
+        tampon[a:a + len(son)] += son
+    return tampon
+
+
+# ------------------------------------------------------------------ réglages, mixage, rendu
+
+def reglages_defaut(ch):
+    """Réglages modifiables après la composition (instrument, timbre, volume, sections où l'instrument joue / est réduit, batterie)."""
+    ids = [s["id"] for s in ch["plan"]["sections"]]
+    arr = ap.arrangement_par_defaut(ch["style"])
+    return {"voix": [{"instrument": v["instrument"], "timbre": v.get("timbre"), "volume": int(100 * VOLUME_ROLE.get(v["role"], 0.8) * volume_instr(v["instrument"], v.get("timbre"))),
+                      "joue": [i for i in ids], "reduit": list(v.get("reduit", [])),
+                      "mix": mix_propre(v.get("mix"), v["role"], v["instrument"], v.get("timbre")), "doublure": doublure_propre(v.get("doublure"))} for v in ch["voix"]],
+            "batterie": True, "kit": kit_defaut(ch, arr), "vol_batterie": 80, "percussions": False, "nuances": True,
+            "basse_auto": True, "accords_auto": True, "variations": True, "kick_basse": True, "vraie_fin": True}
+
+
+def _intervalles_gain(ch, mb, reduit, nuances=True, pct=50, augmente=(), pct_aug=30):
+    """[(début_temps, fin_temps, facteur)] pour chaque section de la chanson (facteur = nuance de la section × réduction éventuelle)."""
+    plan = ch["plan"]
+    par = {s["id"]: s for s in plan["sections"]}
+    out, pos = [], 0.0
+    for sid in plan["ordre"]:
+        sec = par[sid]
+        f = (FACTEUR_ENERGIE[niveau_energie(sec.get("energie") or sec.get("nom"))] if nuances else 1.0) * ((1.0 - max(0, min(100, pct)) / 100.0) if sid in reduit else 1.0) \
+            * ((1.0 + max(0, min(100, pct_aug)) / 100.0) if sid in augmente else 1.0)
+        out.append((pos, pos + sec["mesures"] * mb, f))
+        pos += sec["mesures"] * mb
+    return out
+
+
+def _facteur(intervalles, d):
+    for a, b, f in intervalles:
+        if a - 1e-9 <= d < b - 1e-9:
+            return f
+    return intervalles[-1][2] if intervalles else 1.0
+
+
+def _courbe(n, intervalles, tempo):
+    g = np.ones(n, dtype=np.float64)
+    for a, b, f in intervalles:
+        g[int(a * 60.0 / tempo * ap.SR):min(n, int(b * 60.0 / tempo * ap.SR))] = f
+    k = max(1, int(0.04 * ap.SR))
+    return np.convolve(g, np.ones(k) / k, mode="same")
+
+
+def _pan_gains(pan):
+    ang = (pan + 1) * np.pi / 4
+    return float(np.cos(ang)), float(np.sin(ang))
+
+
+PANS = [0.0, -0.35, 0.35, -0.6, 0.6, -0.2, 0.2, -0.8, 0.8, -0.45, 0.45, 0.0]
+MAX_FONDUS, MAX_SILENCES = 3, 5
+
+
+def _zones_silence(sil, mb, tempo, decal=0.0):
+    """[(mesure, de_s, à_s)] -> [(début, fin)] en temps. mesure : numéro (à partir de 1) dans la chanson entière ; de_s / à_s : secondes écoulées depuis le début de cette
+    mesure (un silence peut déborder sur les mesures suivantes). decal = temps à retrancher (écoute d'une section seule)."""
+    out = []
+    k = tempo / 60.0
+    for z in (sil or [])[:MAX_SILENCES]:
+        try:
+            m, t0, t1 = int(z[0]), float(z[1]), float(z[2])
+        except Exception:
+            continue
+        if m < 1:
+            continue
+        if t0 > t1:
+            t0, t1 = t1, t0
+        if t1 - t0 < 1e-6:
+            continue
+        a, b = (m - 1) * mb + t0 * k - decal, (m - 1) * mb + t1 * k - decal
+        if b > 1e-9:
+            out.append((max(0.0, a), b))
+    return out
+
+
+def _fenetres_fondu(fondus, mb, tempo, decal=0.0):
+    """[{"type": "in"|"out", "mesure": m, "duree": s}] -> [(début, fin, sens)] en temps.
+    Entrée : commence au début de la mesure m ; sortie : finit à la fin de la mesure m. Hors de ces fenêtres, le volume n'est pas touché."""
+    out = []
+    k = tempo / 60.0
+    for f in (fondus or [])[:MAX_FONDUS]:
+        try:
+            m, du = int(f["mesure"]), max(0.1, float(f.get("duree") or 2.0))
+            sens = "out" if f.get("type") == "out" else "in"
+        except Exception:
+            continue
+        if m < 1:
+            continue
+        if sens == "in":
+            a = (m - 1) * mb - decal
+            b = a + du * k
+        else:
+            b = m * mb - decal
+            a = b - du * k
+        if b > 1e-9:
+            out.append((max(0.0, a), b, sens))
+    return sorted(out)
+
+
+def _sans_silence(events, zones, coupures=()):
+    """Retire les notes qui commencent dans un silence ; une note commencée avant est raccourcie à l'entrée du silence.
+    coupures : instants où les notes en cours sont aussi coupées (bords des fondus, pour éviter un saut de volume sur une note tenue)."""
+    if not zones and not coupures:
+        return list(events)
+    pts = [a for a, _ in zones] + list(coupures)
+    out = []
+    for e in events:
+        d, du = e[0], e[1]
+        if any(a - 1e-9 <= d < b - 1e-9 for a, b in zones):
+            continue
+        for a in pts:
+            if d < a - 1e-9 < d + du:
+                du = max(0.02, a - d)
+        out.append((d, du) + tuple(e[2:]))
+    return out
+
+
+def _gain_fondu(fen, d):
+    """Facteur (0 à 1) des fondus au temps d (1 hors des fenêtres)."""
+    for a, b, sens in fen:
+        if a - 1e-9 <= d <= b + 1e-9 and b > a:
+            x = (d - a) / (b - a)
+            return max(0.0, min(1.0, x if sens == "in" else 1.0 - x))
+    return 1.0
+
+
+def _env_fondu(fen, n, tempo):
+    """Enveloppe d'amplitude (n échantillons) des fondus."""
+    g = np.ones(n, dtype=np.float64)
+    ech = lambda t: int(round(t * 60.0 / tempo * ap.SR))
+    for a, b, sens in fen:
+        i0, i1 = ech(a), min(n, ech(b))
+        if i1 > i0:
+            g[i0:i1] = np.linspace(0.0, 1.0, i1 - i0) if sens == "in" else np.linspace(1.0, 0.0, i1 - i0)
+    return g
+
+
+def ecrire_midi_pro(couches, tempo, ralenti=None):
+    """Comme ap.ecrire_midi, avec en plus le volume (CC7) et le panoramique (CC10) de chaque instrument.
+    ralenti = (temps_début, temps_fin, facteur_final) : ralentissement progressif du tempo (ritardando) en fin de chanson."""
+    import struct
+    tpq = 480
+    vlq = ap._vlq
+    t0 = vlq(0) + b"\xff\x51\x03" + int(60000000 / tempo).to_bytes(3, "big")
+    if ralenti and ralenti[1] > ralenti[0]:
+        b0, b1, f1 = ralenti
+        prec_t, x = 0, b0
+        while x < b1 - 1e-9:
+            f = 1.0 - (1.0 - f1) * ((x - b0) / (b1 - b0))
+            tk = int(round(x * tpq))
+            t0 += vlq(tk - prec_t) + b"\xff\x51\x03" + int(60000000 / (tempo * f)).to_bytes(3, "big")
+            prec_t = tk
+            x += 0.5
+    pistes = [t0 + vlq(0) + b"\xff\x2f\x00"]
+    for c in couches:
+        canal, ev = c["canal"], []
+        if canal != 9:
+            ev.append((0, 0, bytes([0xC0 | canal, c["programme"] & 0x7F])))
+        ev.append((0, 0, bytes([0xB0 | canal, 7, int(max(0, min(127, round(c.get("vol", 0.8) * 100))))])))
+        ev.append((0, 0, bytes([0xB0 | canal, 10, int(max(0, min(127, round(64 + 63 * c.get("pan", 0.0)))))])))
+        mx = c.get("mix")
+        if mx and canal != 9:
+            for cc, cle in ((91, "reverb"), (93, "chorus"), (74, "brillance"), (73, "attaque")):
+                ev.append((0, 0, bytes([0xB0 | canal, cc, int(max(0, min(127, round(_entier(mx.get(cle), 0, 100, 50) * 1.27))))])))
+        if canal != 9:
+            def cc11(t, x, ordre=0, ev=ev, canal=canal):      # volume d'expression : amplitude ~ linéaire (racine du contrôleur)
+                ev.append((int(round(t * tpq)), ordre, bytes([0xB0 | canal, 11, int(max(0, min(127, round(127 * max(0.0, min(1.0, x)) ** 0.5))))])))
+            for (fa, fb, sens) in (c.get("fondu") or []):
+                if fb <= fa:
+                    continue
+                t = fa
+                while t < fb - 1e-9:
+                    x = (t - fa) / (fb - fa)
+                    cc11(t, x if sens == "in" else 1.0 - x)
+                    t += 0.25
+                cc11(fb, 1.0 if sens == "in" else 0.0)
+                if sens == "out":
+                    cc11(fb, 1.0, 0.5)        # après les fins de notes, avant les nouvelles attaques de la mesure suivante
+        for (d, du, h, v) in c["events"]:
+            h = int(max(0, min(127, h)))
+            vv = int(max(1, min(127, v * 127)))
+            a = int(round(d * tpq))
+            b = a + max(1, int(round(du * tpq)))
+            ev.append((a, 1, bytes([0x90 | canal, h, vv])))
+            ev.append((b, 0, bytes([0x80 | canal, h, 0])))
+        ev.sort(key=lambda x: (x[0], x[1]))
+        data, prec = b"", 0
+        for (tk, _, msg) in ev:
+            data += vlq(tk - prec) + msg
+            prec = tk
+        pistes.append(data + vlq(0) + b"\xff\x2f\x00")
+    out = b"MThd" + struct.pack(">IHHH", 6, 1, len(pistes), tpq)
+    for p in pistes:
+        out += b"MTrk" + struct.pack(">I", len(p)) + p
+    return out
+
+
+def wav_stereo(g, d, sr=None):
+    """Signal stéréo (échantillons gauche, droite) -> octets WAV 16 bits."""
+    import io
+    import wave
+    st = np.clip(np.stack([g, d], axis=1), -1, 1)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(sr or ap.SR)
+        w.writeframes((st * 32767).astype("<i2").tobytes())
+    return buf.getvalue()
+
+
+def _sf_brut(midi_octets, delai=240):
+    """MIDI -> (signal stéréo float (n, 2), fréquence) avec fluidsynth, SANS normalisation (pour pouvoir mélanger plusieurs rendus). None si indisponible."""
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+    import wave
+    exe, sf = shutil.which("fluidsynth"), ap.chemin_soundfont()
+    if not exe or not sf:
+        return None
+    try:
+        with tempfile.TemporaryDirectory() as dossier:
+            mid, sortie = os.path.join(dossier, "in.mid"), os.path.join(dossier, "out.wav")
+            with open(mid, "wb") as fh:
+                fh.write(midi_octets)
+            r = subprocess.run([exe, "-ni", "-g", "1.0", "-r", "44100", "-F", sortie, sf, mid], capture_output=True, timeout=delai)
+            if r.returncode != 0 or not os.path.exists(sortie):
+                return None
+            with wave.open(sortie, "rb") as w:
+                nch, larg, fr, nb = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+                brut = w.readframes(nb)
+        if larg != 2 or nb < 100:
+            return None
+        y = np.frombuffer(brut, dtype="<i2").astype(np.float64).reshape(-1, nch) / 32768.0
+        if nch == 1:
+            y = np.repeat(y, 2, axis=1)
+        actif = np.where(np.abs(y).max(axis=1) > 0.002)[0]
+        if len(actif) == 0:
+            return None
+        return y[:min(len(y), int(actif[-1]) + int(1.5 * fr))], fr
+    except Exception:
+        return None
+
+
+def rendu_soundfont_stereo(midi_octets, delai=240):
+    """MIDI -> WAV stéréo 44,1 kHz avec de vrais échantillons d'instruments (fluidsynth). Retourne des octets WAV ou None."""
+    r = _sf_brut(midi_octets, delai)
+    if r is None:
+        return None
+    y, fr = r
+    y = y / (np.max(np.abs(y)) + 1e-9) * 0.9
+    return wav_stereo(y[:, 0], y[:, 1], fr)
+
+
+def compresser(x, sr, k):
+    """Compresseur de dynamique (k de 0 à 100 ; 0 = aucun) : réduit l'écart entre notes fortes et faibles, puis relève le niveau moyen (gain de compensation).
+    x : signal mono (n,) ou stéréo (n, 2) ; la stéréo est traitée avec un même gain pour les deux voies. Seuil placé sous le pic du signal
+    (de 6 dB à 18 dB selon k), rapport de 1:1 à 6:1, attaque ~10 ms, relâchement ~120 ms."""
+    k = max(0.0, min(100.0, float(k or 0)))
+    if k <= 0 or len(x) < 10:
+        return x
+    niv = np.abs(x).max(axis=1) if x.ndim == 2 else np.abs(x)
+    hop = max(1, int(sr * 0.002))
+    nh = len(niv) // hop + 1
+    pics = np.pad(niv, (0, nh * hop - len(niv))).reshape(nh, hop).max(axis=1)
+    utiles = pics[pics > 1e-5]
+    if len(utiles) == 0:
+        return x
+    ref_db = 20 * np.log10(np.percentile(utiles, 99))
+    seuil = ref_db - (6.0 + 12.0 * k / 100.0)
+    rapport = 1.0 + 5.0 * k / 100.0
+    niv_db = 20 * np.log10(pics + 1e-9)
+    red = np.where(niv_db > seuil, (niv_db - seuil) * (1.0 - 1.0 / rapport), 0.0)
+    a_att, a_rel = 1 - np.exp(-1 / 5.0), 1 - np.exp(-1 / 60.0)
+    lisse, g = np.zeros(nh), 0.0
+    for i in range(nh):
+        t = red[i]
+        g += (a_att if t > g else a_rel) * (t - g)
+        lisse[i] = g
+    compensation = 0.6 * (ref_db - seuil) * (1.0 - 1.0 / rapport)
+    gain = 10 ** ((compensation - lisse) / 20.0)
+    g_ech = np.interp(np.arange(len(niv)), (np.arange(nh) + 0.5) * hop, gain)
+    return x * (g_ech[:, None] if x.ndim == 2 else g_ech)
+
+
+def _rendu_sf_compresse(couches, comp, tempo, ralenti, k_glob):
+    """Rendu SoundFont avec compression : chaque instrument à compresser est rendu SEUL (même fluidsynth), compressé, puis remixé avec le reste ;
+    ensuite compression d'ensemble éventuelle. Retourne (octets WAV, nombre d'instruments compressés) ou None."""
+    reste = [c for c in couches if not any(c is x for x in comp)]
+    base = _sf_brut(ecrire_midi_pro(reste, tempo, ralenti)) if reste else None
+    stems = []
+    for c in comp:
+        r_ = _sf_brut(ecrire_midi_pro([c], tempo, ralenti))
+        if r_ is not None:
+            stems.append((compresser(r_[0], r_[1], c["compression"]), r_[1]))
+    if base is None and not stems:
+        return None
+    fr = (base or stems[0])[1] if base else stems[0][1]
+    parts = ([base[0]] if base else []) + [y for y, f in stems if f == fr]
+    n = max(len(p) for p in parts)
+    tot = np.zeros((n, 2))
+    for p in parts:
+        tot[:len(p)] += p
+    if k_glob:
+        tot = compresser(tot, fr, k_glob)
+    tot = tot / (np.max(np.abs(tot)) + 1e-9) * 0.9
+    return wav_stereo(tot[:, 0], tot[:, 1], fr), len(stems)
+
+
+def _groove(couches, swing=0.0, humanise=0.0):
+    """Swing (croches de contretemps retardées, 1 = triolet complet) et humanisation (petits décalages de temps et de vélocité), sur les couches MIDI.
+    Reproductible : le même réglage donne toujours le même résultat. Ne s'applique qu'au MIDI et au rendu SoundFont."""
+    import random
+    if swing <= 0 and humanise <= 0:
+        return couches
+    rng = random.Random(12345)
+    out = []
+    for c in couches:
+        evs = []
+        for (d, du, h, v) in c["events"]:
+            if swing > 0 and abs((d % 1.0) - 0.5) < 0.07:
+                d += swing / 6.0
+            if humanise > 0:
+                d = max(0.0, d + rng.uniform(-0.03, 0.03) * humanise)
+                v = max(0.05, min(1.0, v * (1 + rng.uniform(-0.12, 0.12) * humanise)))
+            evs.append((d, du, h, v))
+        out.append(dict(c, events=evs))
+    return out
+
+
+def _plages_beats(plan, mb):
+    """{id de section : [(début, fin) en temps]} dans la chanson jouée (une section répétée a plusieurs plages)."""
+    par = {s["id"]: s["mesures"] for s in plan["sections"]}
+    out, pos = {}, 0.0
+    for sid in plan["ordre"]:
+        out.setdefault(sid, []).append((pos, pos + par[sid] * mb))
+        pos += par[sid] * mb
+    return out
+
+
+def _section_seule(ch, sid):
+    """Copie de la chanson qui ne contient que la section sid (pour l'écouter isolément)."""
+    import copy
+    c2 = copy.deepcopy(ch)
+    plan = c2["plan"]
+    plan["ordre"] = [sid]
+    sec = next(x for x in plan["sections"] if x["id"] == sid)
+    c2["total"] = sec["mesures"]
+    for v in c2["voix"]:
+        if v.get("ok") and v.get("abc_unique"):
+            v["abc"] = assembler(v["abc_unique"], plan, plan["titre"])[0]
+    return c2
+
+
+def rendre_chanson(ch, reglages=None, soundfont=False):
+    """Fabrique l'audio de toute la chanson. Retourne un dict : wav (stéréo), midi, avert, tempo, source.
+    - avec SoundFont : vrais sons d'instruments, stéréo 44,1 kHz (nécessite fluidsynth sur le serveur) ;
+    - sinon : synthèse interne, stéréo 22 kHz."""
+    reg = reglages or reglages_defaut(ch)
+    ch_complet = ch
+    if reg.get("section"):
+        ch = _section_seule(ch, reg["section"])
+    if reg.get("solo"):
+        sel = {reg["solo"]} if isinstance(reg["solo"], str) else set(reg["solo"])
+        nv = []
+        for r in reg["voix"]:
+            mains = (f"{r['instrument']} (main droite)", f"{r['instrument']} (main gauche)")
+            on = r["instrument"] in sel or bool(set(mains) & sel)
+            r2 = dict(r, volume=(r["volume"] if on else 0), doublure=(r.get("doublure") if on else None))
+            if r.get("scinde") and on and r["instrument"] not in sel:
+                r2["scinde"] = dict(r["scinde"], muet_d=mains[0] not in sel, muet_g=mains[1] not in sel)
+            nv.append(r2)
+        reg = dict(reg, voix=nv, batterie=bool(reg.get("batterie")) and "Batterie" in sel)
+    croches = _mesure_en_croches(ch["mesure"])
+    voix = [(v, r) for v, r in zip(ch["voix"], reg["voix"]) if v["ok"] and v["abc"]]
+    arr = ap.arrangement_par_defaut(ch["style"])
+    roles = {v["role"] for v, _ in voix[1:]}
+    ids_tous = [s["id"] for s in ch["plan"]["sections"]]
+    nuances = bool(reg.get("nuances", True))
+
+    def abc_de(v, r):
+        muets = [i for i in ids_tous if i not in r["joue"]]
+        if not muets or not v.get("abc_unique"):
+            return v["abc"]
+        return assembler(v["abc_unique"], ch["plan"], ch["plan"]["titre"], muets, croches)[0]
+
+    v0, r0 = voix[0]
+    a0 = ap.lire_abc(abc_de(v0, r0))
+    mb = a0.get("mesure_beats") or 4.0
+    plages = _plages_beats(ch["plan"], mb)
+    # silences et fondus : numéros de mesure de la chanson entière (en écoute d'une section seule, ramenés au début de cette section)
+    pl_complet = _plages_beats(ch_complet["plan"], mb)
+    decal = pl_complet[reg["section"]][0][0] if reg.get("section") and reg["section"] in pl_complet else 0.0
+
+    def _fen(r, tempo_):
+        return _fenetres_fondu(r.get("fondus"), mb, tempo_, decal)
+
+    def _filtrer(a, r, garde_duree=False):
+        z = _zones_silence(r.get("silences"), mb, ch["tempo"], decal)
+        cp = [b_ if s_ == "out" else a_ for a_, b_, s_ in _fen(r, ch["tempo"])]
+        if not z and not cp:
+            return a
+        ev = _sans_silence(a["events"], z, cp)
+        if not ev and garde_duree:
+            ev = [(0.0, 0.01, 60, 0.001)]      # note inaudible : garde la durée et l'accompagnement automatique
+        return dict(a, events=ev)
+
+    def _scinder(a, r):
+        """[(analyse, réglage)] : si r a un remplacement (« remplace »), les notes des sections concernées passent à l'autre instrument ; accords et basse automatiques inchangés."""
+        sc = r.get("scinde")
+        if sc:
+            point = int(sc.get("point", 60))
+            haut = [e for e in a["events"] if e[2] >= point]
+            bas = [e for e in a["events"] if e[2] < point]
+            if bas and haut:
+                r_d = dict(r, scinde=None, remplace=None, volume=(0 if sc.get("muet_d") else r["volume"]))
+                autre = sc.get("instrument") or r["instrument"]
+                r_g = dict(r, scinde=None, remplace=None, instrument=autre, timbre=(sc.get("timbre") if sc.get("instrument") else r.get("timbre")),
+                           volume=(0 if sc.get("muet_g") else int(round(r["volume"] * max(0, min(150, int(sc.get("volume", 100)))) / 100.0))))
+                return [(dict(a, events=haut), r_d), (dict(a, events=bas, accords=[]), r_g)], True
+            return [(a, dict(r, scinde=None))], None
+        rem = r.get("remplace") or {}
+        zones = [z for sid in (rem.get("sections") or []) for z in plages.get(sid, [])]
+        if not zones or not rem.get("instrument"):
+            return [(a, r)], None
+        dedans = lambda e: any(z0 - 1e-9 <= e[0] < z1 - 1e-9 for z0, z1 in zones)
+        garde = [e for e in a["events"] if not dedans(e)]
+        if len(garde) == len(a["events"]):
+            return [(a, r)], None
+        if not garde:
+            garde = [(0.0, 0.01, 60, 0.001)]      # note inaudible : garde la durée et l'accompagnement automatique
+        a_main = dict(a, events=garde)
+        a_rep = dict(a, events=[e for e in a["events"] if dedans(e)], accords=[])
+        return [(a_main, r), (a_rep, dict(r, instrument=rem["instrument"], timbre=rem.get("timbre"), remplace=None))], True
+    parts0, _ = _scinder(a0, r0)
+    a0, r0, extra0 = _filtrer(parts0[0][0], parts0[0][1], True), parts0[0][1], parts0[1:]
+    i0, t0 = interne(r0["instrument"], r0.get("timbre"))
+    y, midi, avert, tempo = ap.rendre(
+        a0, i0, tempo=ch["tempo"], accords=bool(reg["accords_auto"] and not roles & {"harmonie", "nappe"}),
+        batterie=False, basse=bool(reg["basse_auto"] and "basse" not in roles), kit=kit_son(reg["kit"]), style_acc=arr["style_accompagnement"],
+        instr_acc=arr["instrument_accords"], timbre=t0, reverb=True, source_accords="partition")
+    ig0 = _intervalles_gain(ch, mb, r0["reduit"], nuances, r0.get("reduit_pct", 50), r0.get("augmente", ()), r0.get("augmente_pct", 30))
+    pistes = [{"sig": y.astype(np.float64) * _courbe(len(y), ig0, tempo), "vol": r0["volume"] / 100.0, "pan": 0.0, "layers": [],
+               "compression": int(r0.get("compression") or 0)}]
+    for c in midi:
+        c = dict(c, events=[(d, du, h, min(1.0, v * _facteur(ig0, d))) for (d, du, h, v) in c["events"]])
+        if c["canal"] == 0:
+            c["programme"] = programme_de(r0["instrument"], r0.get("timbre"))
+        c["vol"], c["pan"] = r0["volume"] / 100.0 if c["canal"] == 0 else 0.7, 0.0
+        if c["canal"] == 0 and r0.get("mix"):
+            c["mix"] = r0["mix"]
+        if c["canal"] == 0 and r0.get("compression"):
+            c["compression"] = int(r0["compression"])
+        if c["canal"] == 0:
+            fb0 = _fen(r0, tempo)
+            if fb0:
+                c["fondu"] = fb0
+        pistes[0]["layers"].append(c)
+    canaux = [3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15]
+    autres = [(a_, r_) for a_, r_ in extra0]
+    basse_att = []
+    for v, r in voix[1:]:
+        a_v = _filtrer(ap.lire_abc(abc_de(v, r)), r)
+        if v["role"] == "basse":
+            a_v, n_oct = _basse_au_grave(a_v)
+            if r["volume"] > 0:
+                basse_att += [e[0] for e in a_v["events"]]
+            if n_oct:
+                avert.append(f"La basse ({v['instrument']}) était écrite trop haut : descendue de {n_oct} octave(s) au rendu pour qu'elle joue dans le grave.")
+        autres += _scinder(a_v, r)[0]
+    # doublures : mêmes notes que l'instrument doublé, autre son (ex. piano + lead scie), éventuellement une octave plus haut ou plus bas
+    for v, r in voix:
+        d = doublure_propre(r.get("doublure"))
+        if not d or d["volume"] <= 0:
+            continue
+        a_d = _filtrer(ap.lire_abc(abc_de(v, r)), r)
+        if v["role"] == "basse":
+            a_d = _basse_au_grave(a_d)[0]
+        ev_d = [(e[0], e[1], max(0, min(127, e[2] + d["octave"])), e[3]) for e in a_d["events"]]
+        if ev_d:
+            autres.append((dict(a_d, events=ev_d, accords=[]),
+                           {"instrument": d["instrument"], "timbre": d["timbre"], "volume": d["volume"] * volume_instr(d["instrument"], d["timbre"]), "joue": r["joue"],
+                            "reduit": r["reduit"], "reduit_pct": r.get("reduit_pct", 50), "mix": mix_defaut(v["role"], d["instrument"], d["timbre"]),
+                            "doublure_de": v["instrument"], "silences": r.get("silences"), "fondus": r.get("fondus")}))
+    par_m = {s_["id"]: s_["mesures"] for s_ in ch["plan"]["sections"]}
+    fin_beats = sum(par_m[i] for i in ch["plan"]["ordre"]) * mb
+    vraie_fin = bool(reg.get("vraie_fin", True)) and not reg.get("section") and abs(mb - 4) < 1e-6 and fin_beats >= 3 * mb and not reg.get("solo")
+    notes_fin = _notes_accord_final(ch.get("tonalite")) if vraie_fin else []
+    if notes_fin and len(autres) < len(canaux):
+        base_f = next((r_ for v_, r_ in voix[1:] if v_["role"] in ("nappe", "harmonie")), r0)
+        autres.append((dict(a0, events=[(fin_beats - mb, mb + 1.0, h_, 0.8) for h_ in notes_fin], accords=[]),
+                       {"instrument": base_f["instrument"], "timbre": base_f.get("timbre"), "volume": 80, "joue": list(ids_tous), "reduit": [], "reduit_pct": 50,
+                        "mix": base_f.get("mix"), "final": True}))
+    else:
+        notes_fin = []
+    for k, (a, r) in enumerate(autres):
+        a = _filtrer(a, r)
+        if not a["events"]:
+            continue
+        if k >= len(canaux):
+            avert.append(f"Trop de pistes pour le MIDI : {r['instrument']} (remplacement) ignoré.")
+            continue
+        ii, tt = interne(r["instrument"], r.get("timbre"))
+        yv, mv, av, _ = ap.rendre(a, ii, tempo=tempo, accords=False, basse=False, batterie=False, reverb=True, timbre=tt, octave=0)
+        avert += av
+        ig = _intervalles_gain(ch, mb, r["reduit"], nuances, r.get("reduit_pct", 50), r.get("augmente", ()), r.get("augmente_pct", 30))
+        # instruments GM_PLUS : la synthèse interne utilise un remplaçant dont la tessiture REPLIE les notes ; le MIDI (SoundFont) garde les hauteurs écrites
+        src_ev = a["events"] if r["instrument"] in GM_PLUS else mv[0]["events"]
+        c = dict(mv[0], canal=canaux[k % len(canaux)], programme=programme_de(r["instrument"], r.get("timbre")),
+                 events=[(d, du, h, min(1.0, vv * _facteur(ig, d))) for (d, du, h, vv) in src_ev])
+        c["vol"], c["pan"] = r["volume"] / 100.0, PANS[(k + 1) % len(PANS)]
+        fbk = _fen(r, tempo)
+        if fbk:
+            c["fondu"] = fbk
+        if r.get("mix"):
+            c["mix"] = r["mix"]
+        if r.get("final"):
+            c["final"] = True
+        if r.get("compression"):
+            c["compression"] = int(r["compression"])
+        pistes.append({"sig": yv.astype(np.float64) * _courbe(len(yv), ig, tempo), "vol": r["volume"] / 100.0, "pan": c["pan"], "layers": [c],
+                       "compression": int(r.get("compression") or 0), "fondu": fbk})
+    if reg["batterie"]:
+        evs, fin = construire_batterie(ch, reg["kit"], mb, bool(reg.get("percussions")), bool(reg.get("tambourin")),
+                                       bool(reg.get("roulement")), bool(reg.get("break_pont")), variations=bool(reg.get("variations", True)),
+                                       basse=(basse_att if reg.get("kick_basse", True) and basse_att else None), fin=vraie_fin)
+        mix = reg.get("mix_batterie") or {}
+        groupe = {"kick": "kick", "snare": "snare", "rim": "snare", "clap": "snare", "hat": "hat", "hat_open": "hat"}
+        evs = [(d, s_, min(1.0, v_ * float(mix.get(groupe.get(s_), 1.0)))) for d, s_, v_ in evs]
+        evs = [(d, s_, min(1.0, v_ * _facteur(ig0, d) if nuances else v_)) for d, s_, v_ in evs]
+        zb = _zones_silence(reg.get("silences_batterie"), mb, tempo, decal)
+        if zb:
+            evs = [e_ for e_ in evs if not any(a_ - 1e-9 <= e_[0] < b_ - 1e-9 for a_, b_ in zb)]
+        fbb = _fenetres_fondu(reg.get("fondus_batterie"), mb, tempo, decal)
+        if fbb:
+            evs = [(d, s_, v_ * _gain_fondu(fbb, d)) for d, s_, v_ in evs]
+        c = {"events": [(d, 0.25, NOTES_PERC.get(s_, 42), v_) for d, s_, v_ in evs], "canal": 9, "programme": 0,
+             "vol": reg.get("vol_batterie", 80) / 100.0, "pan": 0.0}
+        pistes.append({"sig": audio_batterie(evs, tempo, len(y), reg["kit"]), "vol": reg.get("vol_batterie", 80) / 100.0, "pan": 0.0, "layers": [c]})
+    couches = [c for p in pistes for c in p["layers"]]
+    if notes_fin:       # fin nette : les autres instruments s'arrêtent après le 1er temps de la dernière mesure, l'accord final sonne seul
+        lim = fin_beats - mb + 1.0 + 1e-9
+        couches = [c if (c.get("canal") == 9 or c.get("final")) else
+                   dict(c, events=[(d, min(du, fin_beats - d + 0.5), h, v) for (d, du, h, v) in c["events"] if d <= lim]) for c in couches]
+    couches = _groove(couches, float(reg.get("swing", 0)), float(reg.get("humanise", 0)))
+    ralenti = (fin_beats - 2 * mb, fin_beats, 0.8) if vraie_fin and fin_beats >= 4 * mb else None
+    midi_octets = ecrire_midi_pro(couches, tempo, ralenti=ralenti)
+    k_glob = int(reg.get("compression_globale") or 0)
+    if soundfont:
+        comp = [c for c in couches if c.get("compression", 0) > 0 and c.get("canal") != 9]
+        if len(comp) > 3:
+            avert.append(f"Compression : {len(comp)} instruments demandés, seuls les 3 premiers sont compressés (chaque instrument demande un rendu séparé).")
+            comp = comp[:3]
+        if comp or k_glob > 0:
+            rc = _rendu_sf_compresse(couches, comp, tempo, ralenti, k_glob)
+            if rc is not None:
+                return {"wav": rc[0], "midi": midi_octets, "avert": avert, "tempo": tempo,
+                        "source": f"SoundFont (vrais sons, stéréo 44,1 kHz) avec compression ({rc[1]} instrument(s)" + (f", ensemble {k_glob}" if k_glob else "") + ")"}
+        wav_sf = rendu_soundfont_stereo(midi_octets)
+        if wav_sf is not None:
+            return {"wav": wav_sf, "midi": midi_octets, "avert": avert, "tempo": tempo, "source": "SoundFont (vrais sons, stéréo 44,1 kHz)"}
+        avert.append("La SoundFont n'a pas répondu (fluidsynth absent ?) : synthèse interne utilisée.")
+    if r0.get("fondus"):
+        avert.append(f"Fondus de {r0['instrument']} (instrument de base) : non appliqués en synthèse interne (ils agiraient aussi sur l'accompagnement automatique) ; ils fonctionnent avec les sons réalistes.")
+    n = max(len(p["sig"]) for p in pistes)
+    G, D = np.zeros(n), np.zeros(n)
+    for p in pistes:
+        gl, gd = _pan_gains(p["pan"])
+        sig = p["sig"] * p["vol"]
+        if p.get("fondu"):
+            sig = sig * _env_fondu(p["fondu"], len(sig), tempo)
+        if p.get("compression"):
+            sig = compresser(sig, ap.SR, p["compression"])
+        G[:len(sig)] += sig * gl
+        D[:len(sig)] += sig * gd
+    if k_glob:
+        GD = compresser(np.stack([G, D], axis=1), ap.SR, k_glob)
+        G, D = GD[:, 0], GD[:, 1]
+    pic = max(np.max(np.abs(G)), np.max(np.abs(D))) + 1e-9
+    return {"wav": wav_stereo(G / pic * 0.9, D / pic * 0.9), "midi": midi_octets, "avert": avert, "tempo": tempo,
+            "source": "synthèse interne (stéréo)"}
+
+
+def partition_complete_abc(ch):
+    """Partition ABC à plusieurs voix (une portée par instrument) à lire dans un logiciel ou une appli de partitions."""
+    voix = [v for v in ch["voix"] if v["ok"] and v["abc"]]
+    entete = [l for l in voix[0]["abc"].split("\n") if re.match(r"^[XTMLQK]:", l) and not l.startswith("K:")]
+    cle = next((l for l in voix[0]["abc"].split("\n") if l.startswith("K:")), "K:C")
+    sortie = list(entete) + ["%%score " + " ".join(f"({i + 1})" for i in range(len(voix)))]
+    for i, v in enumerate(voix):
+        sortie.append(f'V:{i + 1} name="{v["instrument"]}" nm="{v["instrument"][:4]}"')
+    sortie.append(cle)
+    for i, v in enumerate(voix):
+        corps = [l for l in v["abc"].split("\n") if l.strip() and not re.match(r"^[A-Za-z]:", l)]
+        sortie.append(f"V:{i + 1}")
+        sortie += corps
+    return "\n".join(sortie) + "\n"
+
+
+# ------------------------------------------------------------------ retoucher une section, comparer A et B
+
+def _abc_depuis(entete, mesures):
+    lignes = [" | ".join(mesures[i:i + 4]) for i in range(0, len(mesures), 4)]
+    corps = "\n".join(l + (" |]" if k == len(lignes) - 1 else " |") for k, l in enumerate(lignes))
+    return "\n".join(entete) + "\n" + corps + "\n"
+
+
+def proposer_version_b(client, modele, ch, sid, idx, remarque=""):
+    """Réécrit UNIQUEMENT la section sid de la voix idx selon la remarque. Retourne le nouveau abc_unique de la voix (A reste intact).
+    Lève ValueError si la proposition n'est pas valable."""
+    plan = ch["plan"]
+    sec = next(x for x in plan["sections"] if x["id"] == sid)
+    a, b = next((aa, bb) for ss, aa, bb in decalages(plan) if ss["id"] == sid)
+    v = ch["voix"][idx]
+    entete, mesures = decouper_mesures(v["abc_unique"])
+    n = b - a
+    actuel = " | ".join(mesures[a:b]) + " |]"
+    lead_txt = ""
+    if idx != 0:
+        _, ml = decouper_mesures(ch["voix"][0]["abc_unique"])
+        lead_txt = f"Mélodie principale sur la même section : {' | '.join(ml[a:b])}\n"
+    consigne = (
+        f"Chanson de style {ch['style']}, mesure {ch['mesure']}, tonalité {ch.get('tonalite', '')}, tempo {int(ch['tempo'])}. "
+        f"Section « {sec['nom']} » ({n} mesures), énergie : {sec.get('energie') or 'libre'}"
+        + (f", accords : {' '.join(sec['accords'])}" if sec.get("accords") else "") + ".\n"
+        f"Instrument : {v['instrument']} (rôle : {v['role']}).\n{lead_txt}"
+        f"Version actuelle de cette section (A) :\n{actuel}\n\n"
+        f"Remarque de l'utilisateur : {remarque.strip() or 'propose une variante nettement différente, aussi bonne, avec un autre profil rythmique et mélodique'}.\n"
+        f"Écris une AUTRE version (B) de ces {n} mesures seulement, qui tient compte de la remarque. Mêmes chiffrage, tonalité et accords, exactement {n} mesures, "
+        "mêmes règles de notation ; ne recopie pas A.")
+    r = ap._boucle_verifiee(client, modele, _systeme_voix(v["instrument"], v["role"], bool(ch.get("triolets"))), consigne, n, ch["mesure"], ch["tempo"],
+                            ch.get("tonalite", "C"), 3)
+    _, nouv = decouper_mesures(r["abc"])
+    if len(nouv) != n:
+        raise ValueError(f"{len(nouv)} mesures reçues au lieu de {n}")
+    tout = mesures[:a] + nouv + mesures[b:]
+    abc_b = _abc_depuis(entete, tout)
+    _, _, problemes = ap._diagnostic_composition(abc_b, len(mesures))
+    if problemes:
+        raise ValueError("version B refusée : " + " ".join(problemes))
+    assembler(abc_b, plan, plan["titre"])
+    return abc_b
+
+
+def avec_version(ch, idx, abc_unique):
+    """Copie de la chanson dans laquelle la voix idx est remplacée par abc_unique."""
+    import copy
+    c2 = copy.deepcopy(ch)
+    c2["voix"][idx]["abc_unique"] = abc_unique
+    c2["voix"][idx]["abc"], _ = assembler(abc_unique, c2["plan"], c2["plan"]["titre"])
+    return c2
+
+
+def signature(ch):
+    """Empreinte du contenu musical de la chanson : change dès qu'une partie d'un instrument est modifiée."""
+    return hashlib.md5(json.dumps([ch["plan"], [(v["instrument"], v.get("abc")) for v in ch["voix"]]], ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+
+
+def noter_section(ch, sid, instrument, remarque):
+    nom = next(x["nom"] for x in ch["plan"]["sections"] if x["id"] == sid)
+    ch.setdefault("annotations", []).append({"section": sid, "nom": nom, "instrument": instrument, "remarque": remarque.strip()})
+
+
+def _ui_silences_fondus(st, uid, cle, total, tempo, mb):
+    """Fondus (3 au plus) et silences (5 au plus) d'un instrument ou de la batterie. Retourne (silences, fondus)."""
+    if not st.checkbox("✂️ Silences et fondus", False, key=f"ch_sfx{uid}_{cle}",
+                       help="Fondus d'entrée / de sortie placés sur une mesure précise, et silences de quelques secondes, au moment de « Jouer la chanson »."):
+        return [], []
+    dur_m = mb * 60.0 / max(1.0, float(tempo))
+    st.caption(f"Une mesure dure environ {dur_m:.1f} s à ce tempo.")
+    nf = int(ap._nb(st, f"Nombre de fondus (max {MAX_FONDUS})", 0, MAX_FONDUS, 0, 1, key=f"ch_nf{uid}_{cle}",
+                    help="Entrée : le son monte à partir du début de la mesure choisie. Sortie : le son baisse et atteint le silence à la fin de la mesure choisie. "
+                         "Hors de ces mesures, le volume n'est pas modifié."))
+    fondus = []
+    for j in range(nf):
+        f1, f2, f3 = st.columns(3)
+        with f1:
+            sens = st.selectbox(f"Fondu {j + 1}", ["Entrée (fade in)", "Sortie (fade out)"], key=f"ch_ft{uid}_{cle}_{j}")
+        with f2:
+            m = int(ap._nb(st, "Mesure", 1, max(1, total), 1, 1, key=f"ch_fm{uid}_{cle}_{j}"))
+        with f3:
+            du = float(ap._nb(st, "Durée (s)", 0.5, 60.0, 2.0, 0.5, key=f"ch_fd{uid}_{cle}_{j}",
+                              help="Entrée : durée de la montée à partir du début de la mesure. Sortie : durée de la descente, qui se termine à la fin de la mesure."))
+        fondus.append({"type": "out" if sens.startswith("Sortie") else "in", "mesure": m, "duree": du})
+    ns = int(ap._nb(st, f"Nombre de silences (max {MAX_SILENCES})", 0, MAX_SILENCES, 0, 1, key=f"ch_ns{uid}_{cle}",
+                    help="Chaque silence coupe l'instrument entre deux instants, comptés en secondes depuis le début de la mesure choisie (ex. de 1,0 s à 1,5 s)."))
+    sil = []
+    for j in range(ns):
+        s1, s2, s3 = st.columns(3)
+        with s1:
+            m = int(ap._nb(st, f"Silence {j + 1} : mesure", 1, max(1, total), 1, 1, key=f"ch_sm{uid}_{cle}_{j}"))
+        with s2:
+            t0 = float(ap._nb(st, "de (s)", 0.0, 60.0, 1.0, 0.1, key=f"ch_sa{uid}_{cle}_{j}", help="Secondes écoulées depuis le début de la mesure."))
+        with s3:
+            t1 = float(ap._nb(st, "à (s)", 0.0, 60.0, 1.5, 0.1, key=f"ch_sb{uid}_{cle}_{j}",
+                              help="Peut dépasser la durée de la mesure : le silence continue alors sur la suivante."))
+        sil.append((m, t0, t1))
+    return sil, fondus
+
+
+def interface_section(st, client, modele, ch, uid, regl, sf, nom="Miley"):
+    """Bloc « Retoucher une section » : annoter, faire proposer une version B, écouter A et B, garder l'une."""
+    noms = {s_["id"]: s_["nom"] for s_ in ch["plan"]["sections"]}
+    instr = [v["instrument"] for v in ch["voix"] if v["ok"]]
+    st.markdown(f"**✍️ Retoucher une section ({nom} ne change que celle-là)**")
+    c1, c2 = st.columns(2)
+    with c1:
+        sid = st.selectbox("Section", list(noms), format_func=lambda i: f"{i} — {noms[i]}", key=f"ch_as{uid}")
+    with c2:
+        inst = st.selectbox("Instrument", instr, key=f"ch_ai{uid}")
+    rem = st.text_area("Votre remarque (facultatif)", key=f"ch_ar{uid}", height=70,
+                       placeholder="ex : le crochet est trop répétitif ; plus aérien ; moins de notes")
+    b1, b2 = st.columns(2)
+    cle_ab = f"ch_ab_{uid}"
+    with b1:
+        proposer = st.button("🔀 Proposer une version B", key=f"ch_ab_go{uid}", help="A = l'actuelle. B = une autre version de cette section seulement.")
+    with b2:
+        noter = st.button("📝 Noter seulement", key=f"ch_ab_note{uid}", help=f"Garde la remarque ; {nom} la verra dans la discussion.")
+    idx = next(k for k, v in enumerate(ch["voix"]) if v["ok"] and v["instrument"] == inst)
+    if noter and rem.strip():
+        noter_section(ch, sid, inst, rem)
+        st.success("Remarque notée.")
+    if proposer:
+        try:
+            with st.spinner(f"{nom} écrit la version B…"):
+                abc_b = proposer_version_b(client, modele, ch, sid, idx, rem)
+            if rem.strip():
+                noter_section(ch, sid, inst, rem)
+            st.session_state[cle_ab] = {"sid": sid, "idx": idx, "abc_b": abc_b}
+            st.session_state.pop(cle_ab + "_audio", None)
+        except Exception as e:
+            if type(e).__name__ in ("RerunException", "StopException"):
+                raise
+            st.error(f"Version B impossible : {e}")
+    ab = st.session_state.get(cle_ab)
+    if ab:
+        st.caption(f"Comparaison : « {noms.get(ab['sid'], ab['sid'])} » — {ch['voix'][ab['idx']]['instrument']}")
+        if st.button("▶️ Écouter A puis B", key=f"ch_ab_play{uid}"):
+            try:
+                with st.spinner("Synthèse de A et de B…"):
+                    reg_ab = dict(regl, section=ab["sid"], solo=None)
+                    ra = rendre_chanson(ch, reg_ab, soundfont=sf)
+                    rb = rendre_chanson(avec_version(ch, ab["idx"], ab["abc_b"]), reg_ab, soundfont=sf)
+                    st.session_state[cle_ab + "_audio"] = {"A": ap.vers_mp3(ra["wav"]) or ra["wav"], "B": ap.vers_mp3(rb["wav"]) or rb["wav"],
+                                                           "mp3": bool(ap.vers_mp3(ra["wav"]))}
+            except Exception as e:
+                if type(e).__name__ in ("RerunException", "StopException"):
+                    raise
+                st.error(f"Synthèse impossible : {e}")
+        au = st.session_state.get(cle_ab + "_audio")
+        if au:
+            fmt = "audio/mp3" if au["mp3"] else "audio/wav"
+            st.markdown("**Version A (actuelle)**")
+            st.audio(au["A"], format=fmt)
+            st.markdown("**Version B (proposée)**")
+            st.audio(au["B"], format=fmt)
+        k1, k2 = st.columns(2)
+        with k1:
+            if st.button("✅ Garder B", key=f"ch_ab_b{uid}"):
+                v = ch["voix"][ab["idx"]]
+                v["abc_unique"] = ab["abc_b"]
+                v["abc"], _ = assembler(ab["abc_b"], ch["plan"], ch["plan"]["titre"])
+                st.session_state.pop(cle_ab, None)
+                st.session_state.pop(cle_ab + "_audio", None)
+                st.session_state.pop("chanson_audio", None)
+                st.session_state["ch_modif_msg"] = "Version B gardée. Relancez l'écoute de la chanson."
+                st.rerun()
+        with k2:
+            if st.button("↩️ Garder A", key=f"ch_ab_a{uid}"):
+                st.session_state.pop(cle_ab, None)
+                st.session_state.pop(cle_ab + "_audio", None)
+                st.rerun()
+    if ch.get("annotations"):
+        st.caption("Remarques notées : " + " ; ".join(f"{a['nom']} ({a['instrument']}) : {a['remarque']}" for a in ch["annotations"][-6:]))
+
+
+# ------------------------------------------------------------------ avis après écoute : note de la chanson + note et commentaire par section
+
+NIVEAUX = ["Mauvaise", "Pas mal", "Bonne", "Très bien", "J'adore"]
+POIDS = {"Mauvaise": -2, "Pas mal": 0, "Bonne": 1, "Très bien": 2, "J'adore": 3}
+
+
+def classer_avis(avis_sections, style=""):
+    """(aime, evite) : phrases tirées des commentaires par section. Bonne/Très bien/J'adore -> aime ; Mauvaise/Pas mal -> à améliorer (evite)."""
+    aime, evite = [], []
+    for a in avis_sections or []:
+        com = (a.get("commentaire") or "").strip()
+        if not com or a.get("note") not in POIDS:
+            continue
+        phrase = f"{a['nom']} ({style}) : {com}" if style else f"{a['nom']} : {com}"
+        (aime if POIDS[a["note"]] >= 1 else evite).append(phrase)
+    return aime, evite
+
+
+def enregistrer_avis(cfg, ch, niveau, commentaire, avis_sections, garder):
+    """Applique l'avis : sources d'inspiration (votes), fiche de composition (si gardée), préférences durables (commentaires de sections).
+    Retourne la liste des actions faites, en phrases."""
+    faits = []
+    ch["avis"] = {"note": niveau, "commentaire": commentaire.strip()}
+    ch["avis_sections"] = avis_sections
+    note = POIDS[niveau]
+    if ch.get("inspi_ids") and (note != 0 or commentaire.strip()):
+        ap.bib_voter(*cfg, set(ch["inspi_ids"]), max(-2, min(2, note)), commentaire.strip()[:120] or None)
+        faits.append("les sources d'inspiration utilisées sont " + ("favorisées" if note > 0 else "moins favorisées" if note < 0 else "notées"))
+    aime, evite = classer_avis(avis_sections, ch.get("style", ""))
+    if aime or evite:
+        bib, _ = ap.bib_charger(*cfg)
+        pref = next((x for x in bib if x.get("id") == "prefs"), {})
+        ap.bib_enregistrer_preferences(*cfg, {"aime": ap.fusionner_listes(pref.get("aime"), aime), "evite": ap.fusionner_listes(pref.get("evite"), evite)})
+        faits.append("vos commentaires de sections rejoignent vos préférences (ce que vous aimez / voulez éviter)")
+    if garder:
+        ap.bib_ajouter(*cfg, [fiche_composition(ch, note)])
+        faits.append("la structure et les rôles de la chanson sont rangés dans la bibliothèque, sans la mélodie")
+    try:
+        st_bib = ap.bib_charger(*cfg)[0]
+    except Exception:
+        st_bib = None
+    return faits, st_bib
+
+
+def interface_avis(st, ch, cfg, uid):
+    st.markdown("**⭐ Votre avis aide Miley à s'améliorer**")
+    if ch.get("avis") and st.session_state.get("chanson_vote"):
+        st.caption(f"Avis enregistré : {ch['avis']['note']}. Merci ! (Il reste visible pour Miley dans la discussion de la chanson.)")
+        if st.button("Donner un nouvel avis", key=f"ch_av_re{uid}"):
+            st.session_state["chanson_vote"] = False
+            st.rerun()
+        return
+    if st.session_state.get("chanson_vote") and not ch.get("avis"):
+        st.caption("Avis déjà enregistré pour cette chanson. Merci !")
+        return
+    if not cfg:
+        st.caption("La bibliothèque n'est pas configurée : l'apprentissage durable est indisponible.")
+        return
+    niveau = st.selectbox("Note de la chanson", ["—"] + NIVEAUX, key=f"ch_av_n{uid}")
+    com = st.text_input("Commentaire général (facultatif)", key=f"ch_av_c{uid}", max_chars=160, placeholder="ex : belle énergie, la fin traîne un peu")
+    st.caption("Par section : une note et un court commentaire (facultatifs).")
+    avis_s = []
+    for s_ in ch["plan"]["sections"]:
+        c1, c2 = st.columns([1, 2])
+        with c1:
+            n_s = st.selectbox(f"{s_['nom']} ({s_['id']})", ["—"] + NIVEAUX, key=f"ch_av_sn{uid}_{s_['id']}")
+        with c2:
+            t_s = st.text_input("Commentaire", key=f"ch_av_st{uid}_{s_['id']}", max_chars=120, label_visibility="collapsed",
+                                placeholder="ex : crochet trop répétitif")
+        if n_s != "—" or t_s.strip():
+            avis_s.append({"section": s_["id"], "nom": s_["nom"], "note": n_s if n_s != "—" else niveau, "commentaire": t_s.strip()})
+    garder = False
+    if niveau != "—" and POIDS[niveau] >= 1:
+        garder = st.checkbox("Garder la structure de cette chanson en exemple dans la bibliothèque (sans la mélodie)", POIDS[niveau] >= 2, key=f"ch_av_g{uid}")
+    if st.button("Enregistrer mon avis", key=f"ch_av_ok{uid}", disabled=(niveau == "—")):
+        try:
+            faits, bib = enregistrer_avis(cfg, ch, niveau, com, avis_s, garder)
+            if bib is not None:
+                st.session_state["bib"] = bib
+            st.session_state["chanson_vote"] = True
+            st.success("Merci ! Avis enregistré" + (" : " + " ; ".join(faits) + "." if faits else "."))
+        except ap.BibliothequeErreur as e:
+            st.error(str(e))
+        except Exception as e:
+            if type(e).__name__ in ("RerunException", "StopException"):
+                raise
+            st.error(f"Avis non enregistré : {e}")
+
+
+# ------------------------------------------------------------------ travail en cours (survit à une déconnexion)
+
+CHEMIN_TRAVAIL = "bibliotheque/travail_en_cours.json"     # ancien emplacement (une seule chanson), encore lu au besoin
+CHEMIN_REP = "bibliotheque/chansons/"
+CHEMIN_INDEX = CHEMIN_REP + "index.json"
+
+
+def _lire_json(cfg, chemin):
+    r = ap._gh(cfg[0], cfg[1], "GET", chemin)
+    if not r or not r.get("content"):
+        return None, None
+    return json.loads(__import__("base64").b64decode(r["content"]).decode("utf-8")), r.get("sha")
+
+
+def _ecrire_json(cfg, chemin, obj, message):
+    texte = json.dumps(obj, ensure_ascii=False, default=str)
+    r = ap._gh(cfg[0], cfg[1], "GET", chemin)
+    corps = {"message": message, "content": __import__("base64").b64encode(texte.encode("utf-8")).decode("ascii")}
+    if r and r.get("sha"):
+        corps["sha"] = r["sha"]
+    ap._gh(cfg[0], cfg[1], "PUT", chemin, corps)
+    return hashlib.md5(texte.encode("utf-8")).hexdigest()
+
+
+def sauver_chanson(cfg, ch, dial):
+    """Enregistre la chanson (et sa discussion) dans le répertoire de Miley : un fichier par chanson + un index. Retourne l'empreinte écrite."""
+    if not ch.get("uid"):
+        ch["uid"] = hashlib.md5(json.dumps(ch.get("plan"), default=str).encode("utf-8")).hexdigest()[:10]
+    uid = str(ch["uid"])
+    h = _ecrire_json(cfg, CHEMIN_REP + uid + ".json", {"chanson": ch, "dial": dial}, "Chanson de Miley")
+    idx, _ = _lire_json(cfg, CHEMIN_INDEX)
+    idx = [x for x in (idx or []) if x.get("uid") != uid]
+    idx.append({"uid": uid, "titre": ch["plan"]["titre"], "style": ch.get("style", ""), "date": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "nb_voix": len([v for v in ch["voix"] if v.get("ok")]), "total": ch.get("total", 0), "tempo": int(ch.get("tempo", 0) or 0),
+                "avis": (ch.get("avis") or {}).get("note", "")})
+    _ecrire_json(cfg, CHEMIN_INDEX, idx, "Index du répertoire")
+    return h
+
+
+def liste_repertoire(cfg):
+    """Chansons du répertoire, la plus récente d'abord."""
+    idx, _ = _lire_json(cfg, CHEMIN_INDEX)
+    return sorted(idx or [], key=lambda x: x.get("date", ""), reverse=True)
+
+
+def ouvrir_chanson(cfg, uid):
+    """(chanson, discussion) d'une chanson du répertoire, ou (None, [])."""
+    d, _ = _lire_json(cfg, CHEMIN_REP + str(uid) + ".json")
+    if not d:
+        return None, []
+    c = d.get("chanson")
+    if not isinstance(c, dict) or not c.get("plan") or not c.get("voix"):
+        return None, []
+    return c, d.get("dial") or []
+
+
+def supprimer_chanson(cfg, uid):
+    r = ap._gh(cfg[0], cfg[1], "GET", CHEMIN_REP + str(uid) + ".json")
+    if r and r.get("sha"):
+        ap._gh(cfg[0], cfg[1], "DELETE", CHEMIN_REP + str(uid) + ".json", {"message": "Chanson supprimée du répertoire", "sha": r["sha"]})
+    idx, _ = _lire_json(cfg, CHEMIN_INDEX)
+    _ecrire_json(cfg, CHEMIN_INDEX, [x for x in (idx or []) if x.get("uid") != str(uid)], "Index du répertoire")
+
+
+def renommer_chanson(ch, titre):
+    """Change le titre (et les partitions assemblées, qui le portent)."""
+    titre = re.sub(r"[\r\n]+", " ", titre).strip()[:60]
+    if not titre:
+        raise ValueError("Le titre est vide.")
+    ch["plan"]["titre"] = titre
+    for v in ch["voix"]:
+        if v.get("ok") and v.get("abc_unique"):
+            v["abc"], _ = assembler(v["abc_unique"], ch["plan"], titre)
+
+
+def sauver_travail(cfg, ch, dial):
+    return sauver_chanson(cfg, ch, dial)
+
+
+def charger_travail(cfg):
+    """(chanson, discussion) de la chanson la plus récente du répertoire (ou de l'ancien emplacement), sinon (None, [])."""
+    liste = liste_repertoire(cfg)
+    if liste:
+        c, d = ouvrir_chanson(cfg, liste[0]["uid"])
+        if c:
+            return c, d
+    r, _ = _lire_json(cfg, CHEMIN_TRAVAIL)
+    if isinstance(r, dict) and r.get("chanson", {}).get("plan") and r["chanson"].get("voix"):
+        return r["chanson"], r.get("dial") or []
+    return None, []
+
+
+def effacer_travail(cfg):
+    r = ap._gh(cfg[0], cfg[1], "GET", CHEMIN_TRAVAIL)
+    if r and r.get("sha"):
+        ap._gh(cfg[0], cfg[1], "DELETE", CHEMIN_TRAVAIL, {"message": "Travail en cours effacé", "sha": r["sha"]})
+
+
+def interface_repertoire(st, client, cfg, ch):
+    """Répertoire des chansons de Miley : rouvrir, renommer, supprimer."""
+    if not cfg:
+        return
+    cle = "rep_index"
+    if st.session_state.get(cle) is None:
+        try:
+            st.session_state[cle] = liste_repertoire(cfg)
+        except Exception as e:
+            if type(e).__name__ in ("RerunException", "StopException"):
+                raise
+            st.caption(f"Répertoire indisponible : {e}")
+            return
+    liste = st.session_state[cle]
+    with st.expander(f"📚 Répertoire de Miley ({len(liste)} chanson{'s' if len(liste) > 1 else ''})"):
+        if not liste:
+            st.caption("Les chansons composées sont rangées ici automatiquement, avec leur discussion, pour y revenir plus tard.")
+        else:
+            uids = [x["uid"] for x in liste]
+            fmt = {x["uid"]: f"{x['titre']} — {x.get('style', '')} · {x.get('nb_voix', '?')} instr. · {x.get('total', '?')} mesures · {x.get('date', '')[:16]}"
+                   + (f" · {x['avis']}" if x.get("avis") else "") for x in liste}
+            choix = st.selectbox("Chanson", uids, format_func=lambda u: fmt[u], key="rep_choix")
+            b1, b2 = st.columns(2)
+            with b1:
+                if st.button("📂 Rouvrir pour y travailler", key="rep_ouvrir"):
+                    try:
+                        c, d = ouvrir_chanson(cfg, choix)
+                        if not c:
+                            st.error("Cette chanson est introuvable ou illisible.")
+                        else:
+                            st.session_state["chanson"] = c
+                            st.session_state["ch_dial_" + str(c.get("uid", "x"))] = d
+                            st.session_state["chanson_vote"] = bool(c.get("avis"))
+                            st.session_state.pop("chanson_audio", None)
+                            st.session_state["ch_sauve_h"] = None
+                            st.session_state["ch_modif_msg"] = f"« {c['plan']['titre']} » rouverte. Relancez l'écoute."
+                            st.rerun()
+                    except Exception as e:
+                        if type(e).__name__ in ("RerunException", "StopException"):
+                            raise
+                        st.error(f"Ouverture impossible : {e}")
+            with b2:
+                sur = st.checkbox("Confirmer la suppression", key="rep_sur")
+                if st.button("🗑️ Supprimer cette chanson", key="rep_suppr", disabled=not sur):
+                    try:
+                        supprimer_chanson(cfg, choix)
+                        st.session_state.pop(cle, None)
+                        st.rerun()
+                    except Exception as e:
+                        if type(e).__name__ in ("RerunException", "StopException"):
+                            raise
+                        st.error(f"Suppression impossible : {e}")
+        if ch:
+            n1, n2 = st.columns([3, 1])
+            with n1:
+                nouveau = st.text_input("Renommer la chanson en cours", value=ch["plan"]["titre"], key="rep_titre_" + str(ch.get("uid", "x")), max_chars=60)
+            with n2:
+                if st.button("Renommer", key="rep_ren"):
+                    try:
+                        renommer_chanson(ch, nouveau)
+                        st.session_state.pop("chanson_audio", None)
+                        st.rerun()
+                    except Exception as e:
+                        if type(e).__name__ in ("RerunException", "StopException"):
+                            raise
+                        st.error(str(e))
+
+
+# ------------------------------------------------------------------ discussion sur la chanson complète
+
+def contexte_chanson(ch, compact=False):
+    """Texte donné à Miley pour parler de la chanson ENTIÈRE : structure, rôles, présence de chaque instrument et partition de chacun."""
+    plan = ch["plan"]
+    nb_u = sum(x["mesures"] for x in plan["sections"])
+    lignes = [f"CHANSON EN COURS : « {plan['titre']} » — style {ch.get('style', '')}, mesure {ch.get('mesure', '')}, tempo {int(ch.get('tempo', 100))}, "
+              f"tonalité {ch.get('tonalite', '')}, {ch.get('total', '?')} mesures au total.",
+              "Structure : " + texte_plan(plan, ch.get("mesure", "4/4"))[:1800],
+              f"Matière musicale distincte : {nb_u} mesures (une mesure par ligne de section, dans l'ordre des sections ci-dessus)."]
+    if ch.get("contraste"):
+        lignes.append("Contraste entre sections : " + str(ch["contraste"])[:300])
+    if ch.get("avis"):
+        lignes.append(f"Avis de l'utilisateur sur la chanson : {ch['avis']['note']}" + (f" — {ch['avis']['commentaire']}" if ch["avis"].get("commentaire") else "") + ". "
+                      + " ; ".join(f"{a['nom']} : {a['note']}" + (f" ({a['commentaire']})" if a.get("commentaire") else "") for a in ch.get("avis_sections") or []))
+    if ch.get("annotations"):
+        lignes.append("Remarques d'écoute de l'utilisateur sur des sections précises : " +
+                      " ; ".join(f"{a['nom']} / {a['instrument']} : {a['remarque']}" for a in ch["annotations"][-10:]))
+    for v in ch["voix"]:
+        if not v.get("ok"):
+            lignes.append(f"[{v['instrument']}] voix non réussie : {v.get('probleme', '')}")
+            continue
+        lignes.append(f"--- Instrument : {v['instrument']} ({v['role']})" + (f" — {v['description']}" if v.get("description") else ""))
+        mx_ = mix_propre(v.get("mix"), v["role"], v["instrument"], v.get("timbre"))
+        db_ = doublure_propre(v.get("doublure"))
+        lignes.append(f"    mixage : réverbération {mx_['reverb']}, chorus {mx_['chorus']}, brillance {mx_['brillance']} (0 à 100)"
+                      + (f" ; doublé par {db_['instrument']} ({db_['timbre']}, volume {db_['volume']} %, octave {db_['octave']:+d})" if db_ else " ; pas de doublure"))
+        if v.get("reduit"):
+            lignes.append(f"    volume réduit dans les sections : {', '.join(v['reduit'])}")
+        lignes.append("```abc\n" + (v.get("abc_unique") or v["abc"]).strip()[:(1500 if compact else 3500)] + "\n```")
+    try:
+        crit_ = critique_chanson(ch)
+        if crit_:
+            lignes.append("AUTO-CRITIQUE CHIFFRÉE de l'arrangement (mesures automatiques, fiables) :\n" + texte_critique(crit_))
+    except Exception:
+        pass
+    lignes.append("RÈGLE POUR MODIFIER UN INSTRUMENT : réponds avec, pour chaque instrument modifié, un bloc ```abc dont la PREMIÈRE ligne est "
+                  "« % VOIX: <nom exact de l'instrument> » puis la matière COMPLÈTE de cet instrument (entête X/T/M/L/Q/K comme ci-dessus, "
+                  f"exactement {nb_u} mesures aujourd'hui, chaque mesure de la bonne durée, séparées par |, fin |]). Ne modifie que les instruments concernés.")
+    lignes.append("RÈGLE POUR LE MIXAGE ET LES DOUBLURES (c'est POSSIBLE, l'application s'en charge) : ajoute un bloc ```mix contenant un objet JSON "
+                  "{\"nom exact de l'instrument\": {\"reverb\": 0-100, \"chorus\": 0-100, \"brillance\": 0-100, \"doublure\": {\"instrument\": \"...\", \"timbre\": \"...\", "
+                  "\"volume\": 0-150, \"octave\": -12, 0 ou 12}}} (n'indique que ce qui change ; \"doublure\": null la supprime). La doublure rejoue exactement les notes de l'instrument "
+                  "avec un autre son. Réverbération, chorus et brillance ne s'entendent qu'avec la SoundFont (pas en synthèse interne) ; il n'y a PAS de vrai égaliseur ni de "
+                  "compresseur : la brillance fait office de filtre (plus sombre / plus clair) et le volume règle l'équilibre. Dis à l'utilisateur de cliquer sur « Appliquer les changements proposés ».")
+    lignes.append("RÈGLE POUR CHANGER LA DURÉE (le nombre de mesures d'une ou plusieurs sections) : c'est POSSIBLE, l'application s'en charge. Ajoute un bloc ```plan contenant "
+                  "un objet JSON {\"id de section\": nouveau nombre de mesures} (chaque section : de 2 à 16 mesures ; ex. {\"B\": 12} passe la section B à 12 mesures). "
+                  "Les instruments que tu ne ré-écris pas sont adaptés automatiquement (section rallongée en répétant ses mesures, ou raccourcie), donc la chanson "
+                  "reste toujours cohérente ; ceux que tu ré-écris avec des blocs % VOIX doivent alors compter le NOUVEAU total de mesures "
+                  f"(limite : {MAX_UNIQUES} mesures de matière distincte, {MAX_MESURES} mesures au total). Ne dis jamais que ce changement est impossible ; "
+                  "propose-le, et dis à l'utilisateur de cliquer sur « Appliquer les changements proposés ».")
+    return "\n".join(lignes)
+
+
+def revisions_dans(texte):
+    """{nom d'instrument: abc} des blocs ```abc dont la première ligne est « % VOIX: nom »."""
+    out = {}
+    for bloc in re.findall(r"```abc\s*\n(.*?)```", texte or "", re.S):
+        m = re.match(r"\s*%\s*VOIX\s*:\s*(.+)", bloc.split("\n")[0].strip(), re.I)
+        if m:
+            reste = "\n".join(bloc.split("\n")[1:]).strip() + "\n"
+            out[m.group(1).strip()] = reste
+    return out
+
+
+def plan_dans(texte):
+    """{id de section : nouveau nombre de mesures} d'un bloc ```plan {...}``` ; dictionnaire vide s'il n'y en a pas."""
+    for bloc in re.findall(r"```plan\s*\n(.*?)```", texte or "", re.S):
+        try:
+            d = json.loads(bloc)
+        except Exception:
+            continue
+        if isinstance(d, dict):
+            if isinstance(d.get("sections"), dict):
+                d = d["sections"]
+            out = {}
+            for k, v in d.items():
+                try:
+                    out[str(k)] = int(v)
+                except Exception:
+                    pass
+            return out
+    return {}
+
+
+def _redimensionner(abc, plan_ancien, nouv):
+    """Adapte la matière d'une voix à de nouvelles longueurs de sections ({id: mesures}) : rallonge en répétant les mesures de la section, ou raccourcit."""
+    entete, mesures = decouper_mesures(abc)
+    tout = []
+    for s_, a, b in decalages(plan_ancien):
+        seg = mesures[a:b] or ["z8"]
+        n = nouv.get(s_["id"], s_["mesures"])
+        tout += seg[:n] + [seg[i % len(seg)] for i in range(len(seg), n)]
+    return _abc_depuis(entete, tout)
+
+
+def data_depuis_chanson(ch):
+    """La chanson sous la forme d'un MIDI analysable (mêmes données que lire_midi_multi) : voix écrites + batterie automatique."""
+    voix = [v for v in ch["voix"] if v.get("ok") and v.get("abc")]
+    pistes, mb = [], 4.0
+    for k, v in enumerate(voix):
+        a = ap.lire_abc(v["abc"])
+        if k == 0:
+            mb = a.get("mesure_beats") or 4.0
+        notes = [(e[0], e[1], e[2], int(round(max(0.0, min(1.0, e[3])) * 127))) for e in a["events"]]
+        if notes:
+            pistes.append({"nom": v["instrument"], "programme": programme_de(v["instrument"], v.get("timbre")), "batterie": False, "notes": notes})
+    try:
+        arr = ap.arrangement_par_defaut(ch["style"])
+        att = []
+        for v in voix:
+            if v["role"] == "basse":
+                att += [e[0] for e in _basse_au_grave(ap.lire_abc(v["abc"]))[0]["events"]]
+        evs, _ = construire_batterie(ch, kit_defaut(ch, arr), mb, variations=True, basse=att or None, fin=True)
+        dn = [(d, 0.25, NOTES_PERC.get(sd, 42), int(round(min(1.0, vv) * 127))) for d, sd, vv in evs]
+        if dn:
+            pistes.append({"nom": "Batterie", "programme": 0, "batterie": True, "notes": dn})
+    except Exception:
+        pass
+    try:
+        num, den = [int(x) for x in str(ch.get("mesure", "4/4")).split("/")]
+    except Exception:
+        num, den = 4, 4
+    return {"pistes": pistes, "tempo": float(ch.get("tempo", 100)), "mesure": (num, den), "mb": mb}
+
+
+def critique_chanson(ch):
+    """Auto-critique de l'arrangement, par MESURES sur la chanson écrite (pas par avis) : [{gravite: 'important'|'mineur', texte}], les plus graves d'abord.
+    Registres qui se marchent dessus, refrain pas plus plein que le couplet, mélodie sous l'accompagnement, doublures involontaires à l'unisson, etc."""
+    plan = ch["plan"]
+    voix = [v for v in ch["voix"] if v.get("ok") and v.get("abc")]
+    if len(voix) < 2:
+        return []
+    out = []
+    mb = 4.0
+    evs = {}
+    for k, v in enumerate(voix):
+        a = ap.lire_abc(v["abc"])
+        if k == 0:
+            mb = a.get("mesure_beats") or 4.0
+        evs[v["instrument"]] = a["events"]
+    role = {v["instrument"]: v["role"] for v in voix}
+    plages = _plages_beats(plan, mb)
+    sec = {s["id"]: s for s in plan["sections"]}
+    dens, med = {}, {}
+    for sid, pl in plages.items():
+        z0, z1 = pl[0]
+        for ins, ev in evs.items():
+            h = sorted(e[2] for e in ev if z0 - 1e-9 <= e[0] < z1 - 1e-9)
+            dens[(sid, ins)] = len(h) / max(1, sec[sid]["mesures"])
+            med[(sid, ins)] = h[len(h) // 2] if h else None
+    actif = lambda sid, ins: dens[(sid, ins)] >= 1.0
+    eff = {sid: sum(1 for ins in evs if actif(sid, ins)) for sid in sec}
+    tot = {sid: sum(dens[(sid, ins)] for ins in evs) for sid in sec}
+    nom = lambda sid: sec[sid]["nom"]
+    # 1. registres qui se marchent dessus
+    instr = list(evs)
+    for x in range(len(instr)):
+        for y in range(x + 1, len(instr)):
+            a_, b_ = instr[x], instr[y]
+            if "basse" in (role[a_], role[b_]) or "nappe" in (role[a_], role[b_]):
+                continue
+            communs = [sid for sid in sec if actif(sid, a_) and actif(sid, b_) and med[(sid, a_)] is not None and med[(sid, b_)] is not None]
+            proches = [sid for sid in communs if abs(med[(sid, a_)] - med[(sid, b_)]) <= 4]
+            if len(communs) >= 2 and len(proches) >= max(2, len(communs) / 2):
+                out.append({"gravite": "important", "voix": [a_, b_],
+                            "texte": f"{a_} et {b_} jouent dans le même registre (à moins de 4 demi-tons) dans : {', '.join(nom(i) for i in proches)}. "
+                                     "Monter ou descendre l'un d'une octave, ou lui donner un autre rôle."})
+    # 2. le refrain doit monter
+    forts = [i for i in sec if (sec[i].get("energie") == "forte" or "refrain" in nom(i).lower())]
+    calmes = [i for i in sec if i not in forts and any(m in nom(i).lower() for m in ("couplet", "verse"))]
+    if forts and calmes:
+        d_f, d_c = sum(tot[i] for i in forts) / len(forts), sum(tot[i] for i in calmes) / len(calmes)
+        e_f, e_c = sum(eff[i] for i in forts) / len(forts), sum(eff[i] for i in calmes) / len(calmes)
+        if d_f < 1.1 * d_c and e_f <= e_c:
+            out.append({"gravite": "important", "voix": [],
+                        "texte": f"Le refrain n'est pas plus plein que le couplet ({d_f:.1f} contre {d_c:.1f} notes par mesure, {e_f:.1f} contre {e_c:.1f} instruments) : "
+                                 "ajouter un instrument, une doublure ou des notes plus nombreuses au refrain."})
+    # 2 bis. la mélodie du refrain doit contraster avec celle du couplet
+    mel0 = next((v["instrument"] for v in voix if v["role"] == "mélodie"), None)
+    if mel0 and forts and calmes and all(med.get((i, mel0)) is not None for i in forts + calmes):
+        m_f = sum(med[(i, mel0)] for i in forts) / len(forts)
+        m_c = sum(med[(i, mel0)] for i in calmes) / len(calmes)
+        dn_f = sum(dens[(i, mel0)] for i in forts) / len(forts)
+        dn_c = sum(dens[(i, mel0)] for i in calmes) / len(calmes)
+        if m_f - m_c < 2.0 and (dn_c <= 0 or dn_f / dn_c < 1.2):
+            out.append({"gravite": "important", "voix": [mel0],
+                        "texte": f"La mélodie ({mel0}) ne change presque pas entre couplet et refrain (hauteur médiane {m_f - m_c:+.0f} demi-tons, "
+                                 f"{dn_f:.1f} contre {dn_c:.1f} notes par mesure) : monter le refrain d'au moins 4 demi-tons et l'écrire plus dense, avec un hook."})
+    # 3. mélodie sous l'accompagnement
+    mel = next((v["instrument"] for v in voix if v["role"] == "mélodie"), None)
+    if mel:
+        bas = []
+        for sid in forts or list(sec):
+            if med.get((sid, mel)) is None:
+                continue
+            for ins in evs:
+                if ins != mel and role[ins] in ("harmonie", "contre-chant", "ostinato") and actif(sid, ins) and med[(sid, ins)] is not None and med[(sid, ins)] - med[(sid, mel)] >= 3:
+                    bas.append(f"{ins} dans {nom(sid)}")
+        if bas:
+            out.append({"gravite": "important", "voix": [mel],
+                        "texte": f"La mélodie principale ({mel}) est plus grave que l'accompagnement : " + ", ".join(dict.fromkeys(bas)) + ". Elle risque d'être masquée."})
+    # 3 bis. basse écrite trop haut
+    for v in voix:
+        if v["role"] == "basse":
+            h = sorted(e[2] for e in evs[v["instrument"]])
+            if h and h[len(h) // 2] > 55:
+                out.append({"gravite": "important", "voix": [v["instrument"]],
+                            "texte": f"La basse ({v['instrument']}) est écrite trop haut (note MIDI médiane {h[len(h) // 2]}, au-dessus de G3) : ce n'est plus une basse. "
+                                     "Le rendu la descend automatiquement, mais mieux vaut la réécrire entre C2 et C3."})
+    # 3 ter. qualité mélodique et rythmique par voix (sur la première occurrence de chaque section)
+    def mesures_de(ins, sid):
+        z0, z1 = plages[sid][0]
+        par_m = {}
+        for e_ in evs[ins]:
+            if z0 - 1e-9 <= e_[0] < z1 - 1e-9:
+                par_m.setdefault(int((e_[0] - z0) // mb), []).append(e_)
+        return [sorted(par_m.get(i, []), key=lambda x: x[0]) for i in range(sec[sid]["mesures"])], z0
+    lead_ins = voix[0]["instrument"]
+    for ins in evs:
+        patrons, nb_mes, attaques_communes, attaques = [], 0, 0, 0
+        for sid in sec:
+            ms, z0 = mesures_de(ins, sid)
+            ms_l, _ = mesures_de(lead_ins, sid)
+            for i, m_ in enumerate(ms):
+                nb_mes += 1
+                patrons.append(tuple(round(e_[0] - z0 - i * mb, 2) for e_ in m_))
+                if ins != lead_ins and i < len(ms_l):
+                    ons_l = {round(e_[0], 1) for e_ in ms_l[i]}
+                    for e_ in m_:
+                        attaques += 1
+                        attaques_communes += round(e_[0], 1) in ons_l
+        actifs_p = [p_ for p_ in patrons if p_]
+        if len(actifs_p) < 8:
+            continue
+        distincts = len(set(actifs_p))
+        if role[ins] == "contre-chant" and ins != lead_ins and attaques >= 12 and attaques_communes / attaques > 0.7:
+            out.append({"gravite": "important", "voix": [ins],
+                        "texte": f"{ins} (contre-chant) attaque en même temps que la mélodie {round(100 * attaques_communes / attaques)} % du temps : il ne dialogue pas. "
+                                 "Le faire jouer dans les silences de la mélodie, avec moins de notes."})
+        if role[ins] in ("contre-chant", "ostinato") and ins != lead_ins and sum(dens[(s_, ins)] for s_ in sec) / len(sec) > 1.3 * max(1.0, sum(dens[(s_, lead_ins)] for s_ in sec) / len(sec)) and \
+                sum(dens[(s_, ins)] for s_ in sec) / len(sec) > 5:
+            out.append({"gravite": "important", "voix": [ins],
+                        "texte": f"{ins} ({role[ins]}) joue beaucoup plus de notes que la mélodie ({sum(dens[(s_, ins)] for s_ in sec) / len(sec):.1f} par mesure) : "
+                                 "il brouille l'écoute. Le simplifier : phrases courtes, notes longues, silences."})
+        if role[ins] == "mélodie" and distincts / len(actifs_p) > 0.9 and len(actifs_p) >= 12:
+            out.append({"gravite": "important", "voix": [ins],
+                        "texte": f"La mélodie ({ins}) n'a presque aucun rythme qui revient ({distincts} rythmes différents sur {len(actifs_p)} mesures) : on ne retient rien. "
+                                 "Construire un motif rythmique de 2 mesures qui revient avec de petites variations, surtout au refrain."})
+        if role[ins] in ("harmonie", "contre-chant", "ostinato") and len(actifs_p) >= 16 and distincts <= 2:
+            out.append({"gravite": "mineur", "voix": [ins],
+                        "texte": f"{ins} répète le même rythme dans toute la chanson ({distincts} motif(s) pour {len(actifs_p)} mesures) : monotone. "
+                                 "Varier la fin des phrases et donner plus de mouvement au refrain."})
+    # 4. effectif constant / intro trop pleine
+    ens = {frozenset(i for i in evs if actif(sid, i)) for sid in sec}
+    if len(sec) >= 3 and len(evs) >= 3 and len(ens) == 1:
+        out.append({"gravite": "mineur", "voix": [], "texte": "Le même effectif joue dans toutes les sections : aucune entrée ni sortie d'instrument pour faire respirer la chanson."})
+    intro = next((i for i in sec if "intro" in nom(i).lower()), None)
+    if intro and forts and eff[intro] >= max(eff[i] for i in forts) and eff[intro] >= 3:
+        out.append({"gravite": "mineur", "voix": [], "texte": "L'intro est aussi fournie que le refrain : on perd l'effet de montée."})
+    # 5. voix presque muette
+    for ins in evs:
+        if role[ins] != "nappe" and sum(dens[(sid, ins)] for sid in sec) / len(sec) < 0.4:
+            out.append({"gravite": "mineur", "voix": [ins], "texte": f"{ins} joue très peu (moins d'une note toutes les deux mesures en moyenne) : utile ou à retirer ?"})
+    # 6. analyse de l'ensemble : doublures à l'unisson non voulues, basse
+    try:
+        import instrumental as _ins
+        a = _ins.analyser(data_depuis_chanson(ch))
+        for d in a.get("doublures") or []:
+            ni, nj = a["pistes"][d["i"]]["nom"], a["pistes"][d["j"]]["nom"]
+            if "unisson" in d["nature"] and ni in role and nj in role and "basse" not in (role[ni], role[nj]) and not ch_doublure_declaree(ch, ni, nj):
+                out.append({"gravite": "important", "voix": [ni, nj],
+                            "texte": f"{ni} et {nj} jouent les mêmes attaques à l'unisson ou à l'octave sans que ce soit une doublure voulue : écrire une vraie ligne distincte à l'un des deux."})
+        for x in a["pistes"]:
+            if x["role"] == "basse" and x.get("racine_suivie") is not None and x["racine_suivie"] < 0.4:
+                out.append({"gravite": "mineur", "voix": [x["nom"]],
+                            "texte": f"{x['nom']} ne joue la fondamentale de l'accord que {round(x['racine_suivie'] * 100)} % du temps : la basse ancre mal l'harmonie."})
+    except ValueError:
+        pass
+    except ImportError:
+        pass
+    out.sort(key=lambda d: 0 if d["gravite"] == "important" else 1)
+    return out[:8]
+
+
+def ch_doublure_declaree(ch, a, b):
+    for v in ch["voix"]:
+        d = v.get("doublure")
+        if d and ((v["instrument"] == a and d.get("instrument") == b) or (v["instrument"] == b and d.get("instrument") == a)):
+            return True
+    return False
+
+
+def texte_critique(crit):
+    return "\n".join(f"- [{c['gravite']}] {c['texte']}" for c in crit)
+
+
+def corriger_par_critique(client, modele, ch, nom="Miley"):
+    """Miley relit sa propre chanson d'après l'auto-critique chiffrée et propose des corrections, appliquées aussitôt.
+    Retourne (réponse, modifications, échecs) ou None s'il n'y a rien d'important."""
+    crit = [c for c in critique_chanson(ch) if c["gravite"] == "important"]
+    if not crit:
+        return None
+    msg = ("AUTO-CRITIQUE CHIFFRÉE de ton arrangement (mesures faites par l'application sur la chanson écrite, fiables) :\n" + texte_critique(crit) +
+           "\nCorrige ces problèmes avec le MOINS de changements possible : un bloc ```mix (doublure, brillance), ou au plus deux instruments réécrits "
+           "avec un bloc % VOIX (par exemple remonter une partie d'une octave ou changer son rythme). N'abîme pas ce qui fonctionne. Explique en trois phrases ce que tu changes.")
+    txt = discuter_chanson(client, modele, [], ch, msg, nom=nom)
+    ok, ko = appliquer_revisions(ch, txt)
+    return txt, ok, ko
+
+
+def profil_compo(ch, note):
+    """Mesures de la chanson pour apprendre les goûts : nombre d'instruments, tempo, doublures, défauts d'arrangement détectés, instruments utilisés."""
+    try:
+        nb_imp = sum(1 for c in critique_chanson(ch) if c["gravite"] == "important")
+    except Exception:
+        nb_imp = 0
+    return {"nb_voix": sum(1 for v in ch["voix"] if v.get("ok")), "tempo": int(ch.get("tempo", 100)), "style": ch.get("style", ""),
+            "instruments": [v["instrument"] for v in ch["voix"] if v.get("ok")], "doublures": sum(1 for v in ch["voix"] if v.get("doublure")),
+            "critiques_importantes": nb_imp, "sections_fortes": sum(1 for s in ch["plan"]["sections"] if s.get("energie") == "forte"), "note": int(note)}
+
+
+def profil_gouts(bib):
+    """Ce que les NOTES de l'utilisateur apprennent, en chiffres : compare ses chansons les mieux notées aux autres. Vide tant qu'il y a trop peu de données."""
+    comps = [f for f in bib or [] if isinstance(f.get("profil_compo"), dict)]
+    if len(comps) < 4:
+        return []
+    aimes = [f["profil_compo"] for f in comps if int(f.get("votes", 0)) >= 2]
+    autres = [f["profil_compo"] for f in comps if int(f.get("votes", 0)) < 2]
+    if not aimes or not autres:
+        return []
+    moy = lambda L, k: sum(float(x.get(k, 0)) for x in L) / len(L)
+    lig = []
+    for cle, lib, seuil, fmt in (("nb_voix", "instruments", 0.8, "{:.1f}"), ("doublures", "doublures", 0.6, "{:.1f}"), ("tempo", "tempo (BPM)", 8, "{:.0f}"),
+                                 ("critiques_importantes", "défauts d'arrangement détectés", 0.6, "{:.1f}"), ("sections_fortes", "sections fortes", 0.6, "{:.1f}")):
+        a, b = moy(aimes, cle), moy(autres, cle)
+        if abs(a - b) >= seuil:
+            lig.append(f"vos chansons les mieux notées ({len(aimes)}) ont en moyenne " + fmt.format(a) + f" {lib}, contre " + fmt.format(b) + " pour les autres")
+    cp_a, cp_b = Counter(i for x in aimes for i in set(x.get("instruments") or [])), Counter(i for x in autres for i in set(x.get("instruments") or []))
+    pour = [i for i, n in cp_a.items() if n / len(aimes) >= 0.6 and cp_b.get(i, 0) / len(autres) <= 0.3]
+    contre = [i for i, n in cp_b.items() if n / len(autres) >= 0.6 and cp_a.get(i, 0) / len(aimes) <= 0.2]
+    if pour:
+        lig.append("instruments présents dans vos chansons préférées : " + ", ".join(pour[:5]))
+    if contre:
+        lig.append("instruments plus fréquents dans celles que vous aimez moins : " + ", ".join(contre[:5]))
+    return lig
+
+
+def texte_gouts(bib):
+    lig = profil_gouts(bib)
+    if not lig:
+        return ""
+    return "GOÛTS MESURÉS SUR VOS NOTES (statistiques sur vos chansons notées ; tiens-en compte sans en faire une règle absolue) :\n" + "\n".join("* " + x for x in lig)
+
+
+def _basse_au_grave(a):
+    """Garde-fou de registre : une partie de BASSE écrite trop haut (note médiane au-dessus de C3 + un peu) est descendue d'octaves entières (3 au plus,
+    sans passer sous C1) pour qu'elle joue vraiment dans le grave. Retourne (analyse, nombre d'octaves descendues)."""
+    h = sorted(e[2] for e in a["events"])
+    if not h:
+        return a, 0
+    med, n = h[len(h) // 2], 0
+    while med - 12 * n > 52 and n < 3 and h[0] - 12 * (n + 1) >= 24:
+        n += 1
+    if not n:
+        return a, 0
+    return dict(a, events=[(d, du, max(0, hh - 12 * n), v) for (d, du, hh, v) in a["events"]]), n
+
+
+def mix_dans(texte):
+    """{nom d'instrument: {reverb, chorus, brillance, doublure}} d'un bloc ```mix {...}``` ; dictionnaire vide s'il n'y en a pas."""
+    for bloc in re.findall(r"```mix\s*\n(.*?)```", texte or "", re.S):
+        try:
+            d = json.loads(bloc)
+        except Exception:
+            continue
+        if isinstance(d, dict):
+            return {str(k): v for k, v in d.items() if isinstance(v, dict)}
+    return {}
+
+
+def appliquer_mix(ch, texte):
+    """Applique un bloc ```mix aux instruments de la chanson. Retourne (modifications, échecs)."""
+    ok, ko = [], []
+    for nom, m in mix_dans(texte).items():
+        v = next((x for x in ch["voix"] if x["instrument"].lower() == nom.lower()), None)
+        if v is None:
+            ko.append(f"Mixage : instrument « {nom} » introuvable.")
+            continue
+        morceaux = []
+        if any(k in m for k in ("reverb", "chorus", "brillance")):
+            v["mix"] = mix_propre(dict(mix_propre(v.get("mix"), v["role"], v["instrument"], v.get("timbre")), **{k: m[k] for k in ("reverb", "chorus", "brillance") if k in m}),
+                                  v["role"], v["instrument"], v.get("timbre"))
+            morceaux.append("mixage")
+        if "doublure" in m:
+            if m["doublure"] is None:
+                v.pop("doublure", None)
+                morceaux.append("doublure supprimée")
+            else:
+                d = doublure_propre(m["doublure"])
+                if d:
+                    v["doublure"] = d
+                    morceaux.append(f"doublure {d['instrument']}")
+                else:
+                    ko.append(f"{v['instrument']} : doublure refusée (instrument inconnu).")
+        if morceaux:
+            ok.append(f"{v['instrument']} : " + ", ".join(morceaux))
+    if ok:
+        ch["mixv"] = ch.get("mixv", 0) + 1     # fait recharger les curseurs de réglages
+    return ok, ko
+
+
+def appliquer_revisions(ch, texte):
+    """Applique les propositions de Miley : changement de durée de sections (bloc ```plan) et/ou nouvelles parties d'instruments (blocs % VOIX).
+    Les instruments non réécrits sont adaptés automatiquement à la nouvelle durée. Une proposition invalide est refusée sans abîmer la chanson.
+    Retourne (liste des modifications faites, liste des messages d'échec)."""
+    import copy
+    rev = revisions_dans(texte)
+    chg = plan_dans(texte)
+    plan = ch["plan"]
+    ok, ko = appliquer_mix(ch, texte)
+    par = {x["id"]: x for x in plan["sections"]}
+    chg = {k: v for k, v in chg.items() if k in par and v != par[k]["mesures"]}
+    if any(not 2 <= v <= 16 for v in chg.values()):
+        ko.append("Une section doit compter de 2 à 16 mesures : changement de durée refusé.")
+        chg = {}
+    plan2 = copy.deepcopy(plan)
+    for x in plan2["sections"]:
+        x["mesures"] = chg.get(x["id"], x["mesures"])
+    nb_u2 = sum(x["mesures"] for x in plan2["sections"])
+    if chg and (nb_u2 > MAX_UNIQUES or mesures_totales(plan2) > MAX_MESURES):
+        ko.append(f"Durée refusée : {nb_u2} mesures de matière distincte (max {MAX_UNIQUES}) et {mesures_totales(plan2)} mesures au total (max {MAX_MESURES}).")
+        chg, plan2, nb_u2 = {}, plan, sum(x["mesures"] for x in plan["sections"])
+    nouveaux = {}
+    for nom, abc in rev.items():
+        v = next((x for x in ch["voix"] if x["instrument"].lower() == nom.lower()), None)
+        if v is None:
+            ko.append(f"Instrument « {nom} » introuvable dans la chanson.")
+            continue
+        try:
+            _, _, problemes = ap._diagnostic_composition(abc, nb_u2)
+            if problemes:
+                raise ValueError(" ".join(problemes))
+            assembler(abc, plan2, plan2["titre"])
+            nouveaux[id(v)] = (v, abc)
+        except Exception as e:
+            ko.append(f"{v['instrument']} : proposition refusée — {e}")
+    if not rev and not chg:
+        if not ko and not ok:
+            ko.append("Aucune proposition (bloc « % VOIX: … » ou ```plan) dans la dernière réponse.")
+        return ok, ko
+    # voix intactes ou refusées : adaptées à la nouvelle durée
+    prepare = []
+    for v in ch["voix"]:
+        if id(v) in nouveaux:
+            prepare.append((v, nouveaux[id(v)][1], True))
+        elif chg and v.get("ok") and v.get("abc_unique"):
+            try:
+                prepare.append((v, _redimensionner(v["abc_unique"], plan, chg), False))
+            except Exception as e:
+                ko.append(f"{v['instrument']} : adaptation à la nouvelle durée impossible ({e}) ; changement de durée annulé.")
+                return [], ko
+    try:
+        finals = [(v, abc, assembler(abc, plan2, plan2["titre"])[0], neuf) for v, abc, neuf in prepare]
+    except Exception as e:
+        return [], ko + [f"Assemblage impossible ({e}) ; rien n'a été modifié."]
+    if chg:
+        for k, n in chg.items():
+            ok.append(f"section {par[k]['nom']} : {par[k]['mesures']} → {n} mesures")
+        for x in plan["sections"]:
+            x["mesures"] = plan2["sections"][[y["id"] for y in plan2["sections"]].index(x["id"])]["mesures"]
+        ch["total"] = mesures_totales(plan)
+    for v, abc, abc_v, neuf in finals:
+        v["abc_unique"], v["abc"], v["ok"], v["probleme"] = abc, abc_v, True, ""
+        if neuf:
+            ok.append(v["instrument"])
+    return ok, ko
+
+
+
+def _historique_propre(historique, n=14):
+    """Derniers messages non vides, en alternant bien utilisateur / assistant (l'API refuse les messages vides)."""
+    out = []
+    for m in historique[-n:]:
+        txt = str(m.get("content") or "").strip()
+        if not txt or m.get("role") not in ("user", "assistant"):
+            continue
+        if out and out[-1]["role"] == m["role"]:
+            out[-1]["content"] += "\n\n" + txt
+        else:
+            out.append({"role": m["role"], "content": txt})
+    while out and out[0]["role"] != "user":
+        out.pop(0)
+    if out and out[-1]["role"] == "user":
+        out.pop()
+    return out
+
+
+def discuter_chanson(client, modele, historique, ch, message, nom="Miley"):
+    """Réponse de Miley sur la chanson entière. Si la réponse est vide, un second essai avec un contexte réduit ; sinon une erreur claire (jamais de bulle vide)."""
+    suffixe = ("\nTu vois TOUS les instruments de la chanson : parle de leur équilibre, de leurs rôles, de ce qui se superpose ou se marche dessus. "
+               "Pour MODIFIER un ou plusieurs instruments, n'utilise QUE les blocs « % VOIX: nom » décrits dans le contexte (jamais une partition ABC complète unique). "
+               "Réponds toujours par du texte, même brièvement.")
+    base = ap.PROMPT_DIALOGUE.replace("Tu es Mira, compositrice, arrangeuse et professeure de musique", ap.ROLES_AGENTS.get(nom, ap.ROLES_AGENTS["Mira"]))
+    dernier = None
+    for essai, (n_hist, max_tok, compact) in enumerate([(14, 10000, False), (4, 16000, True)]):
+        msgs = _historique_propre(historique, n_hist) + [{"role": "user", "content": message}]
+        systeme = base.replace("{contexte}", contexte_chanson(ch, compact)) + suffixe
+        rep = ap.creer_message(client, model=modele, max_tokens=max_tok, system=systeme, messages=msgs)
+        txt = ap._texte(rep).strip()
+        if txt:
+            return txt
+        dernier = rep
+    types = [getattr(b, "type", "?") for b in getattr(dernier, "content", [])]
+    raise RuntimeError(f"réponse vide (fin : {getattr(dernier, 'stop_reason', '?')}, blocs : {', '.join(types) or 'aucun'}). Réessayez ou reformulez.")
+
+
+# ------------------------------------------------------------------ apprentissage
+
+def fiche_composition(ch, note=1, raison=None):
+    """Fiche ABSTRAITE de la chanson (structure, rôles, accords, mélodie décrite en mots) pour la bibliothèque : Miley s'en inspirera.
+    La mélodie n'est jamais stockée : seule une empreinte non réversible sert à éviter l'auto-copie."""
+    plan = ch["plan"]
+    ordre_noms = {s["id"]: s["nom"] for s in plan["sections"]}
+    lead = ch["voix"][0]
+    metr = {}
+    try:
+        metr = ap.metriques_partition(ap.lire_abc(lead["abc"]))
+    except Exception:
+        pass
+    prog = [f"{s['nom']} : {' '.join(s['accords'])}" for s in plan["sections"] if s["accords"]]
+    techniques = [f"{v['instrument']} ({v['role']})" + (f" : {v['description']}" if v.get("description") else "") for v in ch["voix"] if v["ok"]]
+    f = {
+        "titre": plan["titre"], "resume": plan["explication"], "style_genre": ch["style"],
+        "tonalite_mode": ch.get("tonalite", ""), "chiffrage_tempo": f"{ch['mesure']}, tempo {int(ch['tempo'])}",
+        "forme": " – ".join(ordre_noms[i] for i in plan["ordre"]) + f" ({ch['total']} mesures)",
+        "progression_accords": prog,
+        "rythme": f"formes rythmiques de la mélodie : {metr.get('forme_rythmique', '')}" if metr else "",
+        "melodie": (f"ambitus {metr['ambitus']} demi-tons, {round(metr['pas_conjoints'] * 100)} % de mouvements conjoints" if metr else ""),
+        "techniques": techniques,
+        "a_reutiliser": [f"{s['nom']} ({s['energie'] or 'énergie libre'}) : instruments " + (", ".join(s["actives"]) or "tous") for s in plan["sections"]],
+        "a_eviter": [raison] if raison and note < 0 else [],
+        "abc_transcrit": lead["abc_unique"] or lead["abc"],
+        "source_hash": ap.hash_source(lead["abc_unique"] or lead["abc"]), "source_nom": "composition de Miley",
+        "votes": int(note),
+    }
+    for a in ch.get("avis_sections") or []:
+        if a.get("note") not in POIDS:
+            continue
+        phrase = f"{a['nom']} : {a['note'].lower()}" + (f" — {a['commentaire']}" if a.get("commentaire") else "")
+        (f["a_reutiliser"] if POIDS[a["note"]] >= 2 else f["a_eviter"] if POIDS[a["note"]] <= 0 and a.get("commentaire") else []).append(phrase)
+    try:
+        f["profil_compo"] = profil_compo(ch, note)
+    except Exception:
+        pass
+    ac = ch.get("accords") or {}
+    if ac.get("nb_accords", 0) >= 4:
+        f["coherence_accords"] = {"accords": ac["nb_accords"], "corrects": ac.get("corrects", 0)}
+    return f
+
+
+def ajouter_voix(client, modele, ch, instrument, role, description=""):
+    """Compose une nouvelle voix pour une chanson déjà faite et l'ajoute (lève ValueError en cas d'échec : la chanson n'est alors pas modifiée)."""
+    import copy
+    if len(ch["voix"]) >= 10:
+        raise ValueError("10 instruments au maximum.")
+    plan = copy.deepcopy(ch["plan"])
+    v = {"instrument": instrument, "timbre": timbre_ok(instrument, None), "role": role, "description": description.strip()[:200], "reduit": []}
+    plan["voix"].append(v)
+    for sec in plan["sections"]:
+        sec["actives"].append(instrument)
+    normaliser_presence(plan)
+    nb_u = sum(x["mesures"] for x in plan["sections"])
+    lead = ch["voix"][0]
+    r = composer_voix(client, modele, lead["abc_unique"] or lead["abc"], plan, v, ch["style"], ch["mesure"], ch["tempo"], ch.get("tonalite", "C"),
+                      nb_u, inspiration=ch.get("inspi_texte", ""), richesse=ch.get("richesse", "Moyenne"), triolets=bool(ch.get("triolets")))
+    if not r["ok"]:
+        raise ValueError("la voix n'a pas pu être vérifiée : " + " ".join(r["problemes"]))
+    abc_v, _ = assembler(r["abc"], plan, plan["titre"])
+    ch["plan"] = plan
+    ch["voix"].append(dict(v, abc=abc_v, abc_unique=r["abc"], ok=True, probleme=""))
+
+
+# ------------------------------------------------------------------ interface
+
+def interface(st, client, modele, nom="Miley", mesures_dispo=None):
+    """Contenu de l'onglet « Chanson complète » de Miley."""
+    st.caption(f"{nom} compose une chanson avec une structure (intro, couplets, refrains, pont…) et plusieurs instruments qui ont chacun leur "
+               "mélodie ; certains se superposent, d'autres se taisent selon les sections. Chaque instrument est écrit par un appel à Claude "
+               "(coût : environ 1 appel de plan + 1 pour la mélodie + 1 par instrument, plus d'éventuelles corrections).")
+    c1, c2 = st.columns(2)
+    with c1:
+        style = st.selectbox("Style", ap.STYLES_COMPO, key="ch_style")
+        mesure = st.selectbox("Mesure", ap.METRES, key="ch_mesure")
+    with c2:
+        tonalite = st.selectbox("Tonalité", ap.TONALITES, key="ch_ton")
+        tempo_auto = st.checkbox("Tempo automatique (Miley le choisit)", True, key="ch_tempo_auto",
+                                 help="Miley choisit selon le style, l'ambiance et vos consignes ; le tempo choisi est affiché après la composition.")
+        tempo = int(ap._nb(st, "Tempo (battements par minute)", 50, 200, 100, 1, key="ch_tempo"))
+        if tempo_auto:
+            st.caption("Le tempo ci-dessus est ignoré : Miley choisira.")
+    style_libre = ""
+    if style.startswith("Autre"):
+        style_libre = st.text_input("Précisez le style", key="ch_style_libre")
+    ambiance = st.text_input("Ambiance, thème (facultatif)", key="ch_ambiance", placeholder="ex : nostalgique, dansante, lumineuse")
+    c3, c4 = st.columns(2)
+    with c3:
+        minutes = float(ap._nb(st, "Durée visée (minutes)", 1.0, 4.0, 3.0, 0.5, key="ch_minutes",
+                               help="Miley répète couplets et refrains pour atteindre à peu près cette durée."))
+        bpb = _mesure_en_croches(mesure) / 2.0
+        cible = int(max(16, min(MAX_MESURES, round(minutes * tempo / bpb))))
+        st.caption(f"≈ {cible} mesures" + (" (selon le tempo que Miley choisira)" if tempo_auto else ""))
+    with c4:
+        nb_voix = int(ap._nb(st, "Nombre maximum d'instruments avec leur propre mélodie (Miley choisit lesquels et combien)", 2, MAX_VOIX, 4, 1, key="ch_voix"))
+        triolets = st.checkbox("Autoriser les triolets (groove ternaire)", False, key="ch_triolets",
+                               help="Miley peut écrire des triolets (3 notes en un temps). La lecture, le contrôle des durées et le son les gèrent.")
+    richesse = st.selectbox("Richesse de la mélodie", ["Simple", "Moyenne", "Riche"], index=1, key="ch_richesse")
+    opus = st.checkbox("Composition plus poussée (Opus, bien plus coûteux)", key="ch_opus")
+    cfg = ap.config_bibliotheque(st)
+    use_bib = st.checkbox("S'inspirer de la bibliothèque musicale (fiches, avis, compositions aimées)", value=bool(cfg), key="ch_bib", disabled=not cfg)
+    plan_ref = None
+    if cfg and use_bib:
+        if st.session_state.get("bib") is None:
+            try:
+                st.session_state["bib"] = ap.bib_charger(*cfg)[0]
+            except ap.BibliothequeErreur:
+                pass
+        bib_ui = st.session_state.get("bib") or []
+        gouts = profil_gouts(bib_ui)
+        if gouts:
+            st.caption("🎯 Ce que " + nom + " a appris de vos notes : " + " ; ".join(gouts) + ".")
+        refs = [f for f in bib_ui if isinstance(f.get("plan_orchestre"), dict) and f["plan_orchestre"].get("voix") and f["plan_orchestre"].get("sections")]
+        if refs:
+            etiq = ["— aucune : " + nom + " décide de l'orchestration —"] + [
+                f"{f.get('titre', '?')} — {len(f['plan_orchestre']['voix'])} instruments, {len(f['plan_orchestre']['sections'])} sections" for f in refs]
+            k_ref = st.selectbox("Orchestration de référence (plan d'une fiche analysée dans l'onglet Instrumental)", range(len(etiq)),
+                                 format_func=lambda k: etiq[k], key="ch_ref",
+                                 help="La chanson reprend la structure, les entrées et sorties d'instruments et les doublures de ce morceau ; la mélodie reste originale.")
+            if k_ref:
+                plan_ref = refs[k_ref - 1]
+    autocorr = st.checkbox("Miley se relit et corrige elle-même d'après l'auto-critique chiffrée (un passage de plus, un peu plus coûteux)", False, key="ch_autocorr")
+
+    if st.button(f"🎶 Composer la chanson", key="ch_go"):
+        inspi, ids_inspi, emps, titres, nb_fiches, raison_bib = "", [], None, [], 0, ""
+        if not cfg:
+            raison_bib = "bibliothèque non configurée"
+        elif not use_bib:
+            raison_bib = "option décochée"
+        try:
+            if use_bib and cfg:
+                if st.session_state.get("bib") is None:
+                    st.session_state["bib"] = ap.bib_charger(*cfg)[0]
+                bib = st.session_state["bib"]
+                nb_fiches = len([f for f in bib if f.get("type") != "preferences"])
+                choisies = ap.choisir_inspiration(bib, style_libre or style, mesure, ambiance, k=4, client=client)
+                inspi, ids_inspi = ap.texte_inspiration(choisies), [f.get("id") for f in choisies]
+                titres = [f.get("titre", "?") for f in choisies]
+                if not choisies:
+                    raison_bib = f"aucune fiche adaptée parmi {nb_fiches}"
+                pref = (texte_gouts(bib) + "\n" + ap.texte_preferences(bib)).strip()
+                if pref:
+                    inspi = pref + "\n" + inspi if inspi else pref       # les consignes de l'utilisateur passent en premier
+                emps = [f["empreinte"] for f in bib if f.get("empreinte")] or None
+        except ap.BibliothequeErreur as e:
+            raison_bib = f"erreur de lecture ({e})"
+            st.warning(f"Bibliothèque non utilisée : {e}")
+        statut = st.empty()
+        if tempo_auto:
+            tempo = choisir_tempo(client, modele, style_libre or style, ambiance, mesure, inspi)
+            cible = int(max(16, min(MAX_MESURES, round(minutes * tempo / bpb))))
+            statut.info(f"Tempo choisi par Miley : {tempo} battements par minute.")
+        try:
+            ch = composer_chanson(client, "claude-opus-5-5" if opus else modele,
+                                  {"style": style_libre or style, "tempo": tempo, "mesure": mesure, "tonalite": tonalite, "ambiance": ambiance,
+                                   "richesse": richesse, "cible": cible, "nb_voix": nb_voix, "triolets": triolets,
+                                   "blueprint": plan_ref["plan_orchestre"] if plan_ref else None, "blueprint_titre": plan_ref.get("titre", "") if plan_ref else ""},
+                                  inspiration=inspi, empreintes=emps, suivi=lambda t: statut.info(t))
+            statut.empty()
+            ch["inspi_ids"], ch["inspi_titres"], ch["nb_fiches"], ch["raison_bib"] = ids_inspi, titres, nb_fiches, raison_bib
+            if autocorr:
+                try:
+                    statut.info(f"{nom} se relit d'après l'auto-critique…")
+                    res_a = corriger_par_critique(client, "claude-opus-5-5" if opus else modele, ch, nom)
+                    if res_a:
+                        ch["autocorrection"] = {"reponse": res_a[0][:1500], "faits": res_a[1], "echecs": res_a[2]}
+                except Exception as e_a:
+                    if type(e_a).__name__ in ("RerunException", "StopException"):
+                        raise
+                    ch["avertissements"] = list(ch.get("avertissements") or []) + [f"Auto-correction impossible : {e_a}"]
+            st.session_state["chanson"] = ch
+            st.session_state.pop("chanson_audio", None)
+            st.session_state["chanson_vote"] = False
+        except Exception as e:
+            if type(e).__name__ == "RerunException":
+                raise
+            statut.empty()
+            st.error(f"Composition impossible : {e}")
+
+    if not st.session_state.get("chanson") and cfg and not st.session_state.get("ch_restaure_essai"):
+        st.session_state["ch_restaure_essai"] = True
+        try:
+            c_r, d_r = charger_travail(cfg)
+            if c_r:
+                st.session_state["chanson"] = c_r
+                st.session_state["ch_dial_" + str(c_r.get("uid", "x"))] = d_r
+                st.session_state["chanson_vote"] = True
+                st.session_state["ch_modif_msg"] = "Votre dernière chanson a été retrouvée (travail en cours enregistré automatiquement)."
+        except Exception as e:
+            if type(e).__name__ in ("RerunException", "StopException"):
+                raise
+    ch = st.session_state.get("chanson")
+    if not ch:
+        interface_repertoire(st, client, cfg, None)
+        return
+    if cfg:
+        try:
+            _d = st.session_state.get("ch_dial_" + str(ch.get("uid", "x")), [])
+            _h = hashlib.md5(json.dumps({"c": ch, "d": _d}, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+            if st.session_state.get("ch_sauve_h") != _h:
+                sauver_travail(cfg, ch, _d)
+                st.session_state["ch_sauve_h"] = _h
+                st.session_state.pop("rep_index", None)
+        except Exception as e:
+            if type(e).__name__ in ("RerunException", "StopException"):
+                raise
+            st.caption(f"Sauvegarde automatique impossible : {e}")
+    interface_repertoire(st, client, cfg, ch)
+    plan = ch["plan"]
+    st.subheader(f"🎵 {plan['titre']}")
+    st.markdown(f"**Structure :** " + " → ".join({s['id']: s['nom'] for s in plan['sections']}[i] for i in plan["ordre"])
+                + f" · {ch['total']} mesures (≈ {minutes_de(ch['total'], ch['tempo'], ch['mesure']):.1f} min) · {ch['mesure']} · {int(ch['tempo'])} BPM · {ch.get('tonalite', '')}")
+    ct = ch.get("contraste") or {}
+    if ct:
+        st.caption(f"Contraste couplet / refrain : le refrain est {ct['ecart_hauteur']:+.1f} demi-tons plus haut en moyenne et {ct['rapport_densite']:.1f}× plus dense"
+                   + ("" if ct.get("suffisant") else " (contraste faible : demandez une nouvelle composition si les parties se ressemblent)") + ".")
+    if plan.get("explication"):
+        st.write(plan["explication"])
+    if ch.get("inspi_titres"):
+        st.markdown(f"**📚 Inspirée de {len(ch['inspi_titres'])} fiche(s) de la bibliothèque ({ch.get('nb_fiches', '?')} disponibles) :** "
+                    + " ; ".join(f"« {t} »" for t in ch["inspi_titres"]))
+    else:
+        st.markdown(f"**📚 Aucune fiche utilisée** ({ch.get('raison_bib') or 'raison inconnue'}).")
+    st.markdown("**Instruments :** " + " ; ".join(f"{v['instrument']} ({v['role']})" + ("" if v["ok"] else " ⚠️ non ajouté") for v in ch["voix"]))
+    for a in ch.get("avertissements", []):
+        st.warning(a)
+    if ch.get("plan_reference"):
+        st.caption(f"Orchestration calquée sur la fiche « {ch['plan_reference']} » (structure, entrées et sorties d'instruments, doublures).")
+    if ch.get("autocorrection"):
+        ac_ = ch["autocorrection"]
+        st.caption(f"Auto-correction de {nom} : " + (", ".join(ac_.get("faits") or []) or "aucun changement appliqué") + ("" if not ac_.get("echecs") else " (refusé : " + " ; ".join(ac_["echecs"]) + ")"))
+    try:
+        cle_c = "crit_" + signature(ch)
+        if cle_c not in st.session_state:
+            st.session_state[cle_c] = critique_chanson(ch)
+        crit_ui = st.session_state[cle_c]
+    except Exception as e_c:
+        if type(e_c).__name__ in ("RerunException", "StopException"):
+            raise
+        crit_ui = []
+    st.markdown(f"**🔎 Auto-critique de {nom}** (mesurée sur la chanson écrite)")
+    if crit_ui:
+        for c_ in crit_ui:
+            (st.warning if c_["gravite"] == "important" else st.info)(c_["texte"])
+        if any(c_["gravite"] == "important" for c_ in crit_ui) and st.button(f"🔧 {nom} corrige d'après son auto-critique", key="ch_autocrit_" + str(ch.get("uid", "x"))):
+            try:
+                with st.spinner(f"{nom} se relit…"):
+                    res_c = corriger_par_critique(client, modele, ch, nom)
+                if res_c:
+                    d_c = st.session_state.setdefault("ch_dial_" + str(ch.get("uid", "x")), [])
+                    d_c += [{"role": "user", "content": "Corrige d'après ton auto-critique chiffrée."}, {"role": "assistant", "content": res_c[0]}]
+                    if res_c[1]:
+                        st.session_state.pop("chanson_audio", None)
+                        st.session_state["chanson_vote"] = False
+                        st.session_state["ch_modif_msg"] = "Changements appliqués à : " + ", ".join(res_c[1]) + ". Relancez l'écoute."
+                    for e_r in res_c[2]:
+                        st.warning(e_r)
+                    st.rerun()
+            except Exception as e_c2:
+                if type(e_c2).__name__ in ("RerunException", "StopException"):
+                    raise
+                st.error(f"{nom} n'a pas pu se corriger : {e_c2}")
+    else:
+        st.caption("Aucun défaut d'arrangement détecté par les mesures (registres, montée du refrain, mélodie en dessus, doublures).")
+    ac = ch.get("accords") or {}
+    if ac.get("nb_accords"):
+        st.caption(f"Contrôle des accords : {ac.get('corrects', 0)} sur {ac['nb_accords']} collent avec les notes de la chanson.")
+    if ch.get("reecrit_copie"):
+        st.caption("Garde anti-copie : la mélodie ressemblait trop à une pièce étudiée, elle a été réécrite.")
+    for c in ch.get("critique") or []:
+        st.caption("Autocritique : " + c)
+
+    ids = [s["id"] for s in plan["sections"]]
+    noms = {s["id"]: f"{s['nom']} ({s['id']})" for s in plan["sections"]}
+    uid = ch.get("uid", "x")
+
+    with st.expander("➕ Ajouter un instrument à la chanson"):
+        st.caption("Miley écrit une nouvelle ligne pour cet instrument, accordée à la mélodie et à la structure (un appel à Claude). "
+                   "Les instruments « couleur » (violon, cuivres, cordes…) sont placés surtout dans les refrains.")
+        n_voix = len(ch["voix"])
+        if n_voix >= 10:
+            st.info("Maximum atteint : 10 instruments.")
+        else:
+            e1, e2 = st.columns(2)
+            with e1:
+                nouvel = st.selectbox("Instrument", INSTR_VOIX, key=f"ch_add_i{uid}")
+            with e2:
+                role_n = st.selectbox("Rôle", [r for r in ROLES if r != "mélodie"], index=1, key=f"ch_add_r{uid}")
+            idee = st.text_input("Idée (facultatif)", key=f"ch_add_d{uid}", placeholder="ex : petites réponses entre les phrases")
+            if st.button("Composer et ajouter cette voix", key=f"ch_add_go{uid}"):
+                try:
+                    with st.spinner(f"Miley écrit la voix de {nouvel}…"):
+                        ajouter_voix(client, modele, ch, nouvel, role_n, idee)
+                    st.session_state.pop("chanson_audio", None)
+                    st.rerun()
+                except Exception as e:
+                    if type(e).__name__ in ("RerunException", "StopException"):
+                        raise
+                    st.error(f"Ajout impossible : {e}")
+
+    base = reglages_defaut(ch)
+    with st.expander("🎚️ Réglages des instruments (volume, remplacement, présence par section)"):
+        st.caption("Modifiez puis cliquez sur « Jouer la chanson » : la mélodie reste la même, seuls l'instrument, le volume et la présence changent. "
+                   "Un instrument ne peut être coupé que là où il joue ; pour l'ajouter ailleurs, utilisez « Ajouter un instrument ».")
+        regl = {"voix": []}
+        par_m_ui = {s_["id"]: s_["mesures"] for s_ in plan["sections"]}
+        repere, pos_m = [], 1
+        for sid_ in plan["ordre"]:
+            repere.append(f"{noms.get(sid_, sid_)} : mesures {pos_m} à {pos_m + par_m_ui[sid_] - 1}")
+            pos_m += par_m_ui[sid_]
+        total_m = pos_m - 1
+        mb_ui = _mesure_en_croches(ch["mesure"]) / 2.0
+        st.caption("Repères pour les silences et les fondus — " + " · ".join(repere))
+        for k, (v, r) in enumerate(zip(ch["voix"], base["voix"])):
+            if not v["ok"]:
+                regl["voix"].append(r)
+                continue
+            st.markdown(f"**{v['instrument']} — {v['role']}**" if k else f"**Base : {v['instrument']} — {v['role']}**")
+            a1, a2, a3 = st.columns(3)
+            with a1:
+                liste = INSTR_VOIX if k else list(BASES)
+                instr = st.selectbox("Instrument", liste, index=liste.index(r["instrument"]) if r["instrument"] in liste else 0, key=f"ch_i{uid}_{k}")
+            with a2:
+                tims = timbres_de(instr)
+                tim = st.selectbox("Timbre", tims, index=tims.index(r["timbre"]) if r["timbre"] in tims else 0, key=f"ch_t{uid}_{k}_{instr}")
+            with a3:
+                vol = int(ap._nb(st, "Volume (%)", 0, 150, r["volume"], 5, key=f"ch_v{uid}_{k}"))
+            joue = ids if not k else st.multiselect("Joue dans", ids, default=ids, format_func=lambda i: noms[i], key=f"ch_j{uid}_{k}")
+            red = st.multiselect("Volume réduit dans", ids, default=[i for i in r["reduit"] if i in ids],
+                                 format_func=lambda i: noms[i], key=f"ch_r{uid}_{k}")
+            pct = 50
+            if red:
+                pct = int(ap._nb(st, "Réduction dans ces sections (%)", 5, 100, 50, 5, key=f"ch_rp{uid}_{k}",
+                                 help="5 % = à peine plus discret ; 50 % = moitié moins fort ; 100 % = silence."))
+            aug = st.multiselect("Volume augmenté dans", [i for i in ids if i not in red], default=[], format_func=lambda i: noms[i], key=f"ch_au{uid}_{k}",
+                                 help="Ex : le piano plus présent dans les refrains.")
+            pct_a = 30
+            if aug:
+                pct_a = int(ap._nb(st, "Augmentation dans ces sections (%)", 5, 100, 30, 5, key=f"ch_aup{uid}_{k}",
+                                   help="30 % = un peu plus fort ; 100 % = deux fois plus fort."))
+            entree = {"instrument": instr, "timbre": tim, "volume": vol, "joue": list(joue), "reduit": list(red), "reduit_pct": pct,
+                      "augmente": list(aug), "augmente_pct": pct_a}
+            entree["compression"] = int(ap._nb(st, "Compression (0 = aucune)", 0, 100, int(r.get("compression", 0)), 5, key=f"ch_cp{uid}_{k}",
+                                               help="Réduit l'écart entre notes fortes et faibles : son plus régulier et plus présent (utile sur un piano). "
+                                                    "Appliquée après la composition, au moment de « Jouer la chanson ». 30 à 50 = doux ; au-delà, le son s'écrase. "
+                                                    "Avec les sons réalistes, chaque instrument compressé demande un rendu séparé (3 au plus)."))
+            mv_ = ch.get("mixv", 0)
+            m0 = r.get("mix") or mix_defaut(v["role"], v["instrument"], v.get("timbre"))
+            st.caption("Mixage (SoundFont) : 0 à 100")
+            x1, x2, x3 = st.columns(3)
+            with x1:
+                rv = int(ap._nb(st, "Réverbération", 0, 100, m0["reverb"], 5, key=f"ch_mr{uid}_{k}_{mv_}"))
+            with x2:
+                cr = int(ap._nb(st, "Chorus", 0, 100, m0["chorus"], 5, key=f"ch_mc{uid}_{k}_{mv_}"))
+            with x3:
+                br = int(ap._nb(st, "Brillance (50 = neutre)", 0, 100, m0["brillance"], 5, key=f"ch_mb{uid}_{k}_{mv_}"))
+            entree["mix"] = {"reverb": rv, "chorus": cr, "brillance": br, "attaque": m0.get("attaque", 50)}
+            sil_, fd_ = _ui_silences_fondus(st, uid, str(k), total_m, ch["tempo"], mb_ui)
+            if sil_:
+                entree["silences"] = sil_
+            if fd_:
+                entree["fondus"] = fd_
+            d0 = r.get("doublure")
+            liste_d = ["— aucune —"] + INSTR_VOIX
+            d_i = st.selectbox("Doubler avec (mêmes notes, autre son)", liste_d, index=liste_d.index(d0["instrument"]) if d0 and d0["instrument"] in liste_d else 0,
+                               key=f"ch_di{uid}_{k}_{mv_}")
+            if d_i != "— aucune —":
+                y1, y2, y3 = st.columns(3)
+                with y1:
+                    tims_d = timbres_de(d_i)
+                    d_t = st.selectbox("Timbre de la doublure", tims_d, index=tims_d.index(d0["timbre"]) if d0 and d0["instrument"] == d_i and d0["timbre"] in tims_d else 0,
+                                       key=f"ch_dt{uid}_{k}_{d_i}_{mv_}")
+                with y2:
+                    d_v = int(ap._nb(st, "Volume de la doublure (%)", 0, 150, d0["volume"] if d0 else 60, 5, key=f"ch_dv{uid}_{k}_{mv_}"))
+                with y3:
+                    d_o = st.selectbox("Octave", list(OCTAVES_DOUBLURE), index=list(OCTAVES_DOUBLURE).index(d0["octave"]) if d0 else 1,
+                                       format_func=lambda o: {-12: "plus grave", 0: "identique", 12: "plus aigu"}[o], key=f"ch_do{uid}_{k}_{mv_}")
+                entree["doublure"] = {"instrument": d_i, "timbre": d_t, "volume": d_v, "octave": d_o}
+            rs = st.multiselect("Remplacer cet instrument dans les sections", ids, default=[], format_func=lambda i: noms[i], key=f"ch_rs{uid}_{k}",
+                                help="Ex : le piano est remplacé par la guitare dans les couplets seulement. Mêmes notes, autre instrument ; accords et basse automatiques inchangés.")
+            if rs:
+                q1, q2 = st.columns(2)
+                with q1:
+                    autre_i = st.selectbox("…par", INSTR_VOIX, index=INSTR_VOIX.index("Guitare") if "Guitare" in INSTR_VOIX and instr != "Guitare" else 0,
+                                           key=f"ch_ri{uid}_{k}")
+                with q2:
+                    tims2 = timbres_de(autre_i)
+                    autre_t = st.selectbox("Timbre du remplaçant", tims2, key=f"ch_rt{uid}_{k}_{autre_i}")
+                entree["remplace"] = {"instrument": autre_i, "timbre": autre_t, "sections": list(rs)}
+            if st.checkbox("Séparer en deux parties : main droite (aigu) et main gauche (grave)", False, key=f"ch_sc{uid}_{k}",
+                           help="Chaque partie peut avoir son volume et son instrument, et s'écouter seule dans « Écouter une partie »."):
+                try:
+                    hs_ = sorted(e_[2] for e_ in ap.lire_abc(v["abc"])["events"])
+                    pt0 = int(hs_[len(hs_) // 2]) if hs_ else 60
+                except Exception:
+                    pt0 = 60
+                z1, z2 = st.columns(2)
+                with z1:
+                    pt = int(ap._nb(st, "Note de coupure (MIDI ; 60 = do central)", 24, 96, pt0, 1, key=f"ch_scp{uid}_{k}",
+                                    help="Les notes à partir de cette hauteur forment la main droite, les plus graves la main gauche. Par défaut : la note médiane de la partie."))
+                with z2:
+                    vg = int(ap._nb(st, "Volume de la main gauche (%)", 0, 150, 100, 5, key=f"ch_scv{uid}_{k}"))
+                liste_g = ["— même instrument —"] + INSTR_VOIX
+                g_i = st.selectbox("Instrument de la main gauche", liste_g, key=f"ch_sci{uid}_{k}")
+                sc_ = {"point": pt, "volume": vg}
+                if g_i != "— même instrument —":
+                    tg = timbres_de(g_i)
+                    sc_.update({"instrument": g_i, "timbre": st.selectbox("Timbre de la main gauche", tg, key=f"ch_sct{uid}_{k}_{g_i}")})
+                entree["scinde"] = sc_
+            regl["voix"].append(entree)
+        st.markdown("**Batterie et accompagnement**")
+        arr0 = ap.arrangement_par_defaut(ch["style"])
+        b1, b2, b3 = st.columns(3)
+        with b1:
+            regl["batterie"] = st.checkbox("Batterie", True, key=f"ch_bat2{uid}")
+        with b2:
+            kit0 = kit_defaut(ch, arr0)
+            propres = kits_du_style(ch["style"])
+            kits = [kit0] + [k_ for k_ in propres if k_ != kit0] + [k_ for k_ in (tous_les_kits() or [arr0["kit"]]) if k_ != kit0 and k_ not in propres]
+            regl["kit"] = st.selectbox("Style de batterie", kits, index=0, key=f"ch_kit{uid}",
+                                       help="Les premiers choix sont les kits du style de la chanson (" + ", ".join(propres[:6]) + "…), puis tous les autres. "
+                                            "Le kit proposé varie d'une chanson à l'autre selon le tempo.")
+        with b3:
+            regl["vol_batterie"] = int(ap._nb(st, "Volume batterie (%)", 0, 150, 80, 5, key=f"ch_vb{uid}"))
+        m1, m2, m3 = st.columns(3)
+        with m1:
+            vk = int(ap._nb(st, "Grosse caisse (%)", 0, 130, 100, 5, key=f"ch_mk{uid}"))
+        with m2:
+            vs = int(ap._nb(st, "Caisse claire / clap (%)", 0, 130, 100, 5, key=f"ch_ms{uid}"))
+        with m3:
+            vh = int(ap._nb(st, "Charlestons (%)", 0, 130, 100, 5, key=f"ch_mh{uid}"))
+        regl["mix_batterie"] = {"kick": vk / 100.0, "snare": vs / 100.0, "hat": vh / 100.0}
+        t1, t2, t3 = st.columns(3)
+        with t1:
+            regl["tambourin"] = st.checkbox("Tambourin", False, key=f"ch_tamb{uid}", help="Sur les temps dans les sections moyennes, en croches dans les refrains.")
+        with t2:
+            regl["roulement"] = st.checkbox("Roulement de caisse claire avant le refrain", False, key=f"ch_roul{uid}",
+                                            help="Montée en doubles-croches sur les 2 derniers temps (4/4), à la place du remplissage de toms.")
+        with t3:
+            regl["break_pont"] = st.checkbox("Silence de batterie au début du pont", False, key=f"ch_brk{uid}")
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            regl["percussions"] = st.checkbox("Percussions en plus", False, key=f"ch_perc{uid}",
+                                              help="Shaker, congas : ajoutés dans les sections moyennes et fortes.")
+        with c2:
+            regl["nuances"] = st.checkbox("Nuances par section", True, key=f"ch_nuan{uid}",
+                                          help="Plus doux dans l'intro, plein dans les refrains (selon l'énergie prévue par le plan).")
+        with c3:
+            regl["basse_auto"] = st.checkbox("Basse automatique", True, key=f"ch_bas2{uid}")
+        with c4:
+            regl["accords_auto"] = st.checkbox("Accords automatiques", True, key=f"ch_acc2{uid}")
+        regl["compression_globale"] = int(ap._nb(st, "Compression d'ensemble (0 = aucune)", 0, 100, 0, 5, key=f"ch_cg{uid}",
+                                                 help="Compresse le mélange final : plus de cohésion et de présence. 20 à 40 suffisent en général."))
+        if regl["batterie"]:
+            st.markdown("**Batterie : silences et fondus**")
+            sil_b, fd_b = _ui_silences_fondus(st, uid, "bat", total_m, ch["tempo"], mb_ui)
+            if sil_b:
+                regl["silences_batterie"] = sil_b
+            if fd_b:
+                regl["fondus_batterie"] = fd_b
+        w1, w2, w3 = st.columns(3)
+        with w1:
+            regl["variations"] = st.checkbox("Batterie qui varie selon la section", True, key=f"ch_var{uid}",
+                                             help="Crash et charleston ouvert au refrain, demi-temps et ride au pont, remplissages en fin de phrase.")
+        with w2:
+            regl["kick_basse"] = st.checkbox("Grosse caisse calée sur la basse", True, key=f"ch_kb{uid}",
+                                             help="La grosse caisse attaque en même temps que la basse écrite.")
+        with w3:
+            regl["vraie_fin"] = st.checkbox("Vraie fin", True, key=f"ch_vf{uid}",
+                                            help="Ralentissement sur les 2 dernières mesures, accord final tenu, un seul coup de batterie. Appliqué au MIDI et au rendu SoundFont.")
+    with st.expander("🔍 Écouter une partie / le groove"):
+        noms_sec = {s_["id"]: s_["nom"] for s_ in plan["sections"]}
+        o_sec = st.selectbox("Écouter seulement la section", ["Toute la chanson"] + list(noms_sec), format_func=lambda i: i if i == "Toute la chanson" else f"{i} — {noms_sec[i]}", key=f"ch_sec{uid}")
+        choix_solo = []
+        for r_ in regl["voix"]:
+            etiq = ([f"{r_['instrument']} (main droite)", f"{r_['instrument']} (main gauche)"] if r_.get("scinde") else [r_["instrument"]])
+            choix_solo += [e_ for e_ in etiq if e_ not in choix_solo]
+        choix_solo.append("Batterie")
+        o_solo = st.multiselect("Écouter seulement ces instruments (plusieurs possibles ; vide = tous)", choix_solo, default=[], key=f"ch_solo{uid}",
+                                help="Choisissez par exemple le piano et la basse pour les entendre ensemble. Une partie séparée en deux mains apparaît en deux entrées.")
+        regl["section"] = None if o_sec == "Toute la chanson" else o_sec
+        regl["solo"] = list(o_solo) or None
+        regl["swing"] = ap._nb(st, "Swing (0 = droit, 100 = ternaire)", 0, 100, 0, 5, key=f"ch_sw{uid}") / 100.0
+        regl["humanise"] = ap._nb(st, "Humanisation (légers décalages de temps et de force)", 0, 100, 0, 5, key=f"ch_hu{uid}") / 100.0
+        st.caption("Le swing et l'humanisation agissent sur le rendu SoundFont et le fichier MIDI, pas sur la synthèse interne.")
+    sf_ok = ap.soundfont_disponible()
+    sf = st.checkbox("🎹 Sons réalistes (SoundFont, stéréo)", True, key="ch_sf") if sf_ok else False
+    if sf_ok:
+        banques = ap.soundfonts_installees()
+        if len(banques) > 1:
+            noms_b = [ap.etiquette_soundfont(b) for b in banques]
+            ap.SF_CHOISIE = banques[noms_b.index(st.selectbox("Banque de sons", noms_b, key="ch_banque",
+                                                              help="Plusieurs SoundFonts sont installées : comparez-les à l'oreille. La première est la préférée de l'application."))]
+        else:
+            ap.SF_CHOISIE = None
+        if banques:
+            st.caption("Banque de sons utilisée : " + ap.etiquette_soundfont(ap.chemin_soundfont() or ""))
+    if not sf_ok:
+        st.caption("Sons réalistes indisponibles sur ce serveur : synthèse interne (stéréo). Les instruments ajoutés (orgue, clarinette…) "
+                   "sonnent alors comme leur instrument voisin.")
+    if st.button("▶️ Jouer la chanson", key="ch_play"):
+        try:
+            with st.spinner("Synthèse de tous les instruments, cela peut prendre un moment…"):
+                rr = rendre_chanson(ch, regl, soundfont=sf)
+                mp3 = ap.vers_mp3(rr["wav"])
+            st.session_state["chanson_audio"] = {"wav": rr["wav"], "mp3": mp3, "midi": rr["midi"], "av": rr["avert"], "source": rr["source"],
+                                                 "nom": re.sub(r"[^\w\- ]", "", plan["titre"]).strip() or "chanson", "sig": signature(ch)}
+        except Exception as e:
+            if type(e).__name__ in ("RerunException", "StopException"):
+                raise
+            st.error(f"Synthèse impossible : {e}")
+    res = st.session_state.get("chanson_audio")
+    if res and res.get("sig") != signature(ch):
+        st.warning("La chanson a été modifiée depuis cette écoute. Cliquez sur « ▶️ Jouer la chanson » pour entendre la version actuelle.")
+        res = None
+    if res:
+        st.caption("Rendu : " + res.get("source", ""))
+        for a in res["av"]:
+            st.warning(a)
+        st.audio(res["mp3"] or res["wav"], format="audio/mp3" if res["mp3"] else "audio/wav")
+        d1, d2 = st.columns(2)
+        with d1:
+            st.download_button("Télécharger en MP3" if res["mp3"] else "Télécharger en WAV", res["mp3"] or res["wav"],
+                               file_name=res["nom"] + (".mp3" if res["mp3"] else ".wav"),
+                               mime="audio/mpeg" if res["mp3"] else "audio/wav", key="ch_dl")
+        with d2:
+            st.download_button("Télécharger le MIDI (tous les instruments)", res["midi"], file_name=res["nom"] + ".mid", mime="audio/midi", key="ch_dl_mid")
+
+    interface_section(st, client, modele, ch, uid, regl, sf, nom)
+
+    with st.expander("Partitions de chaque instrument (ABC, chanson complète)"):
+        for v in ch["voix"]:
+            if v["ok"]:
+                st.markdown(f"**{v['instrument']}** — {v['role']}")
+                st.code(v["abc"], language=None)
+        st.download_button("Télécharger la partition complète (tous les instruments, ABC)", partition_complete_abc(ch),
+                           file_name=re.sub(r"[^\w\- ]", "", plan["titre"]).strip() + ".abc", mime="text/plain", key="ch_dl_abc")
+        if st.button("Envoyer la mélodie principale dans l'éditeur (plus bas)", key="ch_vers_editeur"):
+            st.session_state["abc_pending"] = ch["voix"][0]["abc"]
+            st.session_state["part_notes"] = "Mélodie principale de la chanson complète chargée depuis l'onglet Chanson."
+            st.rerun()
+
+    # ----- discussion sur la chanson entière (tous les instruments)
+    st.markdown(f"**💬 Discuter de cette chanson avec {nom}** (elle voit tous les instruments)")
+    uid = ch.get("uid", "x")
+    cle_d = "ch_dial_" + str(uid)
+    dial = st.session_state.setdefault(cle_d, [])
+    dial[:] = [m_d for m_d in dial if str(m_d.get("content") or "").strip()]
+    for m_d in dial:
+        with st.chat_message("user" if m_d["role"] == "user" else "assistant"):
+            st.markdown(m_d["content"])
+    with st.form("ch_dial_form_" + str(uid), clear_on_submit=True):
+        msg = st.text_area("Votre message", key="ch_dial_in_" + str(uid), height=90,
+                           placeholder="ex : la basse couvre le piano au refrain ; rends le violon plus discret au couplet ; que joue la guitare au pont ?")
+        envoyer = st.form_submit_button("Envoyer")
+    if envoyer and msg.strip():
+        try:
+            with st.spinner(f"{nom} réfléchit…"):
+                rep_d = discuter_chanson(client, modele, dial, ch, msg.strip(), nom=nom)
+            dial += [{"role": "user", "content": msg.strip()}, {"role": "assistant", "content": rep_d}]
+            st.rerun()
+        except Exception as e:
+            if type(e).__name__ in ("RerunException", "StopException"):
+                raise
+            st.error(f"{nom} n'a pas pu répondre : {e}")
+    g1, g2 = st.columns(2)
+    with g1:
+        if dial and dial[-1]["role"] == "assistant" and (revisions_dans(dial[-1]["content"]) or plan_dans(dial[-1]["content"]) or mix_dans(dial[-1]["content"])):
+            if st.button("✅ Appliquer les changements proposés", key="ch_dial_appl_" + str(uid),
+                         help="Remplace la partie des instruments modifiés ; ensuite, relancez l'écoute."):
+                ok_r, ko_r = appliquer_revisions(ch, dial[-1]["content"])
+                if ok_r:
+                    st.session_state.pop("chanson_audio", None)
+                    st.session_state["chanson_vote"] = False
+                    st.session_state["ch_modif_msg"] = "Changements appliqués à : " + ", ".join(ok_r) + ". Relancez l'écoute."
+                for e_r in ko_r:
+                    st.warning(e_r)
+                if ok_r:
+                    st.rerun()
+    with g2:
+        if dial and st.button("🗑️ Effacer cette discussion", key="ch_dial_eff_" + str(uid)):
+            st.session_state[cle_d] = []
+            st.rerun()
+    if st.session_state.get("ch_modif_msg"):
+        st.success(st.session_state.pop("ch_modif_msg"))
+
+    interface_avis(st, ch, cfg, uid)
+
+
+# ------------------------------------------------------------------ fiche technique (ce que Miley peut vraiment utiliser)
+
+def fiche_technique():
+    """Texte exact des capacités techniques de l'atelier, tiré du code : instruments, kits, SoundFont, rendu. Donné à Miley pour qu'elle ne devine pas."""
+    sf = ap.chemin_soundfont()
+    import os
+    import shutil
+    lig = ["FICHE TECHNIQUE EXACTE DE TON ATELIER (fiable : générée par le code ; ne la contredis pas)"]
+    lig.append("SoundFont : " + (os.path.basename(sf) + " (General MIDI, lue par FluidSynth, réverbération et chorus par défaut de FluidSynth)" if sf and shutil.which("fluidsynth")
+               else "indisponible sur ce serveur pour l'instant ; synthèse interne utilisée"))
+    lig.append("Rendu : SoundFont stéréo 44,1 kHz, ou synthèse interne stéréo 22 kHz (avec réverbération). Panoramique automatique par instrument "
+               "(base au centre, les autres répartis gauche/droite) ; volume par instrument ; nuances par section (intro douce, refrain plein) ; "
+               "présence ou volume réduit par section. NOUVEAU : swing, humanisation (SoundFont/MIDI), écoute d'une section seule ou d'un instrument seul.")
+    lig.append(f"Limites : {MAX_MESURES} mesures au maximum assemblées, {MAX_UNIQUES} mesures de matière distincte, 10 instruments (12 pistes MIDI au plus avec les remplacements par section), {ap.MAX_NOTES} notes lues par partition ; "
+               "chiffrages ABC courants (4/4, 3/4, 6/8, 12/8…) ; un seul tempo et une seule tonalité par chanson (pas de modulation ni de changement de tempo en cours de morceau) ; "
+               "tu n'écris ni reprises ni voltas. Triolets : la lecture, le contrôle des durées et le son les gèrent ; tu en écris seulement si l'utilisateur a coché « Autoriser les triolets ».")
+    inst = []
+    for i in INSTR_VOIX:
+        t = timbres_de(i)
+        inst.append(f"{i} (" + ", ".join(f"{x or 'standard'}={programme_de(i, x)}" for x in t) + ")")
+    lig.append(f"{len(INSTR_VOIX)} instruments (timbre = numéro de programme General MIDI, à partir de 0) : " + " ; ".join(inst))
+    lig.append("PRODUCTION : sons synthé disponibles = « Synthé (lead) » (Carré=80, Scie=81), « Synthé (nappe) » (Pad chaud=89, Pad aérien=94), « Basse synthé » (38, 39, Carrée=87), "
+               "« Cordes synthé » (50, 51), « Boîte à musique » (10, célesta 8, glockenspiel 9), « Cloches », « Guitare électrique » (Claire=27, Saturée=29, Distorsion=30). "
+               "Par instrument : réverbération, chorus et brillance (0 à 100, SoundFont seulement) et une DOUBLURE (mêmes notes, autre son, octave -12/0/+12, volume propre). "
+               "Il n'y a PAS d'égaliseur paramétrique ni de compresseur : tu règles la séparation des registres par le choix des instruments, de leur tessiture et de la brillance.")
+    lig.append("Batterie : " + str(len(tous_les_kits())) + " « kits » = " + ", ".join(tous_les_kits()) + ". ATTENTION : un kit est un MOTIF RYTHMIQUE (quels coups, à quels temps), pas un jeu de "
+               "sons : avec la SoundFont, tous utilisent le même kit General MIDI standard (canal 9, programme 0). Il n'y a donc pas de vrai kit 808/trap côté SoundFont ; "
+               "en synthèse interne, les sons sont synthétisés pour chaque coup.")
+    lig.append("Kits de batterie par style (le kit d'une chanson est tiré parmi ceux qui vont avec son tempo) : " +
+               " ; ".join(f"{st_} = " + ", ".join(kits_du_style(st_)[:10]) + (f" (+ {len(kits_du_style(st_)) - 10} variantes numérotées)" if len(kits_du_style(st_)) > 10 else "")
+                          for st_ in KITS_PAR_STYLE) + ".")
+    lig.append("Batterie, détail : coups disponibles = grosse caisse, caisse claire, charleston fermé et ouvert, rimshot (side stick), clap, tambourin, toms, ride, crash, shaker, "
+               "congas, cloche de vache. Kits pop : « Pop », « Pop dansante (four on the floor) » (grosse caisse sur tous les temps, clap sur 2 et 4, charleston ouvert sur les contretemps, "
+               "tambourin), « Pop backbeat (couplets) », « Pop half-time (power ballad) » (caisse claire seulement au temps 3), « Ska / calypso » (contretemps). "
+               "Batterie vivante (réglages « Batterie qui varie selon la section », « Grosse caisse calée sur la basse », « Vraie fin », actifs par défaut) : crash toutes les 4 mesures et charleston ouvert au refrain, "
+               "demi-temps avec ride au pont, remplissages de fin de phrase (4 et 8 mesures), grosse caisse qui suit les attaques de la basse écrite, "
+               "fin avec ralentissement sur les 2 dernières mesures, accord final tenu de la tonalité et un seul coup de batterie. "
+               "Transitions automatiques : batterie plus douce dans l'intro (rimshot à la place de la caisse claire), remplissage de toms avant une section plus forte ou un refrain, crash sur le premier temps "
+               "quand l'énergie monte. Options de l'utilisateur : roulement de caisse claire en doubles-croches avant le refrain, silence de batterie au début du pont, tambourin, percussions, "
+               "volume séparé grosse caisse / caisse claire / charlestons. Les charlestons s'écrivent en croches ou doubles-croches (pas de triolets). Les vélocités sont réglées par motif, "
+               "sans notes fantômes.")
+    lig.append("Notes de percussion (General MIDI, identiques pour tous les kits) : " + ", ".join(f"{k}={v}" for k, v in NOTES_PERC.items()) + ". Pas de snap ni de charleston roulé dédiés.")
+    return "\n".join(lig)
+
+
+# ------------------------------------------------------------------ discussion générale avec Miley
+
+def interface_discussion(st, client, modele, nom="Miley"):
+    """Onglet « Discuter avec Miley » : conversation libre sur son travail ; l'utilisateur donne des consignes, Miley dit ce dont elle a besoin ;
+    ce qui est validé est enregistré dans la bibliothèque et ajouté à toutes les compositions suivantes."""
+    cfg = ap.config_bibliotheque(st)
+    st.caption(f"Parlez à {nom} de son travail en général : méthode, styles, structure, ce que vous aimez ou voulez éviter. {nom} peut dire ce dont elle a besoin. "
+               "Vous choisissez ensuite ce qu'elle retient : ces consignes seront appliquées à ses prochaines compositions.")
+    if not cfg:
+        st.info("Pour que les consignes soient gardées, la bibliothèque doit être configurée (dépôt GitHub privé). La discussion reste possible, mais rien ne sera enregistré.")
+    bib = None
+    if cfg:
+        try:
+            if st.session_state.get("bib") is None:
+                st.session_state["bib"] = ap.bib_charger(*cfg)[0]
+            bib = st.session_state["bib"]
+        except ap.BibliothequeErreur as e:
+            st.error(str(e))
+    prefs = ap.preferences_de(bib) or {}
+    orient, besoins = list(prefs.get("orientations") or []), list(prefs.get("besoins") or [])
+
+    if st.session_state.get("dg_message"):
+        st.success(st.session_state.pop("dg_message"))
+    with st.expander(f"📌 Consignes retenues ({len(orient)}) et besoins de {nom} ({len(besoins)})", expanded=bool(orient or besoins)):
+        st.markdown("**Vos consignes** (appliquées à chaque composition quand elles concernent le style demandé)")
+        if orient:
+            retirer = st.multiselect("Retirer des consignes", orient, key="dg_retirer_o")
+            if retirer and st.button("Retirer les consignes choisies", key="dg_retirer_o_go"):
+                try:
+                    st.session_state["bib"] = ap.bib_regler_consignes(*cfg, orientations=[x for x in orient if x not in retirer])
+                    st.rerun()
+                except ap.BibliothequeErreur as e:
+                    st.error(str(e))
+        else:
+            st.caption("Aucune consigne pour l'instant.")
+        n_dg = st.session_state.get("dg_n", 0)
+        direct = st.text_input("Ajouter une consigne directement", key=f"dg_direct_{n_dg}", disabled=not cfg,
+                               placeholder="ex : Pour le rap, garder une mélodie minimale et laisser des silences pour la voix")
+        if st.button("Ajouter cette consigne", key="dg_direct_go", disabled=not cfg) and direct.strip():
+            try:
+                st.session_state["bib"] = ap.bib_regler_consignes(*cfg, orientations=ap.fusionner_listes(orient, [direct]))
+                st.session_state["dg_n"] = n_dg + 1
+                st.session_state["dg_message"] = "Consigne ajoutée : elle sera appliquée aux prochaines compositions."
+                st.rerun()
+            except ap.BibliothequeErreur as e:
+                st.error(str(e))
+        st.markdown(f"**Besoins exprimés par {nom}** (ce qu'elle voudrait pour mieux composer)")
+        if besoins:
+            for b in besoins:
+                st.markdown(f"- {b}")
+            regles = st.multiselect("Marquer comme réglés ou retirer", besoins, key="dg_retirer_b")
+            if regles and st.button("Retirer ces besoins", key="dg_retirer_b_go"):
+                try:
+                    st.session_state["bib"] = ap.bib_regler_consignes(*cfg, besoins=[x for x in besoins if x not in regles])
+                    st.rerun()
+                except ap.BibliothequeErreur as e:
+                    st.error(str(e))
+        else:
+            st.caption("Aucun besoin exprimé pour l'instant : demandez-lui ce dont elle aurait besoin.")
+
+    with st.expander("🔧 Fiche technique de Miley (ce qu'elle sait de son atelier)"):
+        st.caption("Texte généré par le code et transmis à Miley dans cette discussion. Vous y trouvez la SoundFont, la liste des instruments et des kits : "
+                   "vous pouvez le lire pour répondre à ses besoins techniques.")
+        st.code(fiche_technique(), language=None)
+
+    hist = st.session_state.setdefault("dg_hist", [])
+    for m in hist:
+        st.markdown(("**Vous :** " if m["role"] == "user" else f"**{nom} :** ") + m["content"])
+    n_msg = st.session_state.get("dg_msg_n", 0)
+    msg = st.text_area("Votre message", key=f"dg_msg_{n_msg}", height=160,
+                       placeholder=f"ex : Demande à {nom} ce dont elle a besoin pour mieux composer du rap, ou donne-lui une consigne sur la structure des chansons.")
+    b1, b2, b3 = st.columns(3)
+    with b1:
+        envoyer = st.button("Envoyer", key="dg_envoyer")
+    with b2:
+        retenir = st.button("Que retiens-tu ?", key="dg_retenir", disabled=not hist)
+    with b3:
+        effacer = st.button("Effacer la discussion", key="dg_effacer", disabled=not hist)
+    if effacer:
+        st.session_state["dg_hist"] = []
+        st.session_state.pop("dg_prop", None)
+        st.rerun()
+    if envoyer and msg.strip():
+        try:
+            with st.spinner(f"{nom} réfléchit…"):
+                rep = ap.discuter_generale(client, modele, hist, msg.strip(), ap.contexte_miley(bib, st.session_state.get("chanson")) + "\n\n" + fiche_technique())
+            hist += [{"role": "user", "content": msg.strip()}, {"role": "assistant", "content": rep}]
+            st.session_state["dg_msg_n"] = n_msg + 1
+            st.session_state.pop("dg_prop", None)
+            st.rerun()
+        except Exception as e:
+            if type(e).__name__ in ("RerunException", "StopException"):
+                raise
+            st.error(f"Discussion impossible : {e}")
+    if retenir:
+        try:
+            with st.spinner(f"{nom} résume ce qu'elle retient…"):
+                st.session_state["dg_prop"] = ap.propositions_generales(client, modele, hist)
+        except Exception as e:
+            if type(e).__name__ in ("RerunException", "StopException"):
+                raise
+            st.error(f"Résumé impossible : {e}")
+    prop = st.session_state.get("dg_prop")
+    if prop is not None:
+        if not prop:
+            st.info("Rien de précis à retenir pour l'instant : continuez la discussion.")
+        else:
+            choix = {}
+            for cle, titre in (("orientations", "Consignes à retenir"), ("besoins", f"Besoins de {nom}")):
+                if prop.get(cle):
+                    sel = st.multiselect(titre, prop[cle], default=prop[cle], key=f"dg_sel_{cle}")
+                    if sel:
+                        choix[cle] = sel
+            if choix and st.button("✅ Enregistrer", key="dg_enregistrer", disabled=not cfg):
+                try:
+                    st.session_state["bib"] = ap.bib_regler_consignes(
+                        *cfg, orientations=ap.fusionner_listes(orient, choix.get("orientations")) if choix.get("orientations") else None,
+                        besoins=ap.fusionner_listes(besoins, choix.get("besoins"), 15) if choix.get("besoins") else None)
+                    st.session_state.pop("dg_prop", None)
+                    st.session_state["dg_hist"] = []
+                    st.session_state["dg_message"] = f"Enregistré : {nom} appliquera ces consignes dans ses prochaines compositions."
+                    st.rerun()
+                except ap.BibliothequeErreur as e:
+                    st.error(str(e))
