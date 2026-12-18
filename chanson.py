@@ -4968,6 +4968,13 @@ def _parts_dispo(st, cfg):
     return vus
 
 
+def choix_long(st, titre, options, cle, tous=False):
+    """Choix multiple pour des TEXTES LONGS : une case à cocher par texte (le texte passe à la ligne, donc se lit en entier sur téléphone) ;
+    un menu déroulant coupe les phrases longues sur une seule ligne. Retourne la liste des textes cochés."""
+    st.markdown(f"**{titre}**")
+    return [o for i, o in enumerate(options) if st.checkbox(str(o), value=tous, key=f"{cle}_{i}_{abs(hash(str(o))) % 100000}")]
+
+
 def interface_discussion(st, client, modele, nom="Miley"):
     """Onglet « Discuter avec Miley » : conversation libre sur son travail ; l'utilisateur donne des consignes, Miley dit ce dont elle a besoin ;
     ce qui est validé est enregistré dans la bibliothèque et ajouté à toutes les compositions suivantes."""
@@ -4992,7 +4999,7 @@ def interface_discussion(st, client, modele, nom="Miley"):
     with st.expander(f"📌 Consignes retenues ({len(orient)}) et besoins de {nom} ({len(besoins)})", expanded=bool(orient or besoins)):
         st.markdown("**Vos consignes** (appliquées à chaque composition quand elles concernent le style demandé)")
         if orient:
-            retirer = st.multiselect("Retirer des consignes", orient, key="dg_retirer_o")
+            retirer = choix_long(st, "Cochez les consignes à retirer", orient, "dg_retirer_o")
             if retirer and st.button("Retirer les consignes choisies", key="dg_retirer_o_go"):
                 try:
                     st.session_state["bib"] = ap.bib_regler_consignes(*cfg, orientations=[x for x in orient if x not in retirer])
@@ -5014,9 +5021,7 @@ def interface_discussion(st, client, modele, nom="Miley"):
                 st.error(str(e))
         st.markdown(f"**Besoins exprimés par {nom}** (ce qu'elle voudrait pour mieux composer)")
         if besoins:
-            for b in besoins:
-                st.markdown(f"- {b}")
-            regles = st.multiselect("Marquer comme réglés ou retirer", besoins, key="dg_retirer_b")
+            regles = choix_long(st, "Cochez les besoins réglés ou à retirer", besoins, "dg_retirer_b")
             if regles and st.button("Retirer ces besoins", key="dg_retirer_b_go"):
                 try:
                     st.session_state["bib"] = ap.bib_regler_consignes(*cfg, besoins=[x for x in besoins if x not in regles])
@@ -5076,7 +5081,7 @@ def interface_discussion(st, client, modele, nom="Miley"):
             choix = {}
             for cle, titre in (("orientations", "Consignes à retenir"), ("besoins", f"Besoins de {nom}")):
                 if prop.get(cle):
-                    sel = st.multiselect(titre, prop[cle], default=prop[cle], key=f"dg_sel_{cle}")
+                    sel = choix_long(st, titre + " (décochez ce que vous ne voulez pas garder)", prop[cle], f"dg_sel_{cle}", tous=True)
                     if sel:
                         choix[cle] = sel
             if choix and st.button("✅ Enregistrer", key="dg_enregistrer", disabled=not cfg):
